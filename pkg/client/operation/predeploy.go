@@ -2,15 +2,16 @@ package operation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/containerd/errdefs"
 	"github.com/docker/compose/v2/pkg/progress"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/pkg/stringid"
 	cliprogress "github.com/psviderski/uncloud/internal/cli/progress"
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/psviderski/uncloud/pkg/api"
@@ -35,42 +36,6 @@ const DefaultPreDeployTimeout = 5 * time.Minute
 // It exceeds the default Docker stop grace period of 10 seconds before the container is killed.
 const preDeployStopTimeout = 30 * time.Second
 
-// StopPreDeployOperation stops a running pre-deploy hook container from a previous deployment.
-type StopPreDeployOperation struct {
-	MachineID string
-	// MachineName is used for formatting the operation as part of the deployment plan.
-	MachineName string
-	Container   api.ServiceContainer
-}
-
-func (o *StopPreDeployOperation) Execute(ctx context.Context, cli Client) error {
-	ctx = cliprogress.WithEventID(ctx,
-		cliprogress.OldPreDeployHookEventID(o.Container.ServiceName(), o.Container.ID, o.MachineName))
-	if err := cli.StopContainer(ctx, o.Container.ServiceID(), o.Container.ID, container.StopOptions{}); err != nil {
-		if !errdefs.IsNotFound(err) {
-			return fmt.Errorf("stop pre-deploy hook container '%s': %w", o.Container.ID, err)
-		}
-	}
-	return nil
-}
-
-func (o *StopPreDeployOperation) Format() string {
-	displayName := o.Container.ServiceSpec.Name + tui.Faint.Render("/") + o.Container.ShortID()
-	status, _ := o.Container.HumanState()
-
-	return tui.BoldRed.Render("⏹") + "   " +
-		tui.Faint.Render("stop pre-deploy hook") + " " +
-		displayName + " " +
-		tui.Faint.Render("("+status+")") + " " +
-		tui.Faint.Render("on") + " " +
-		o.MachineName
-}
-
-func (o *StopPreDeployOperation) String() string {
-	return fmt.Sprintf("StopPreDeployOperation[machine_id=%s container_id=%s]",
-		o.MachineID, o.Container.ID)
-}
-
 // RunPreDeployOperation runs a one-shot pre-deploy hook container before service deployment.
 type RunPreDeployOperation struct {
 	ServiceID string
@@ -78,128 +43,65 @@ type RunPreDeployOperation struct {
 	MachineID string
 	// MachineName is used for formatting the operation as part of the deployment plan.
 	MachineName string
-	// OldContainerIDs are pre-deploy hook containers from previous deployments to remove.
-	OldContainerIDs []string
 }
 
-func (o *RunPreDeployOperation) Execute(ctx context.Context, cli Client) error {
-	// Remove old pre-deploy containers.
-	for _, id := range o.OldContainerIDs {
-		oldCtx := cliprogress.WithEventID(ctx, cliprogress.OldPreDeployHookEventID(o.Spec.Name, id, o.MachineName))
-		_ = cli.StopContainer(oldCtx, o.ServiceID, id, container.StopOptions{})
-		err := cli.RemoveContainer(oldCtx, o.ServiceID, id, container.RemoveOptions{RemoveVolumes: true})
-		if err != nil && !errdefs.IsNotFound(err) {
-			return fmt.Errorf("remove old pre-deploy hook container '%s': %w", id, err)
-		}
-	}
-
+func (o *RunPreDeployOperation) Execute(ctx context.Context, cluster Client) error {
+	cli := cluster.OnMachine(o.MachineID, o.MachineName, o.Spec.Name)
 	// Set the event ID override so all downstream client methods (create, start, stop) use the same
 	// pre-deploy hook progress event instead of the generic container one.
 	ctx = cliprogress.WithEventID(ctx, cliprogress.PreDeployHookEventID(o.Spec.Name, o.MachineName))
 
-	resp, err := cli.CreatePreDeployHookContainer(ctx, o.ServiceID, o.Spec, o.MachineID)
+	resp, err := cli.CreatePreDeployHookContainer(ctx, o.ServiceID, o.Spec)
 	if err != nil {
 		return fmt.Errorf("create pre-deploy hook container: %w", err)
 	}
-	if err = cli.StartContainer(ctx, o.ServiceID, resp.ID); err != nil {
+	if err = cli.StartContainer(ctx, resp.ID); err != nil {
 		return fmt.Errorf("start pre-deploy hook container: %w", err)
 	}
 
-	timeout := DefaultPreDeployTimeout
-	if o.Spec.PreDeploy.Timeout != nil {
-		timeout = *o.Spec.PreDeploy.Timeout
-	}
-
-	return o.waitForExit(ctx, cli, resp.ID, timeout)
-}
-
-// waitForExit polls the container state until it exits or the timeout is reached.
-func (o *RunPreDeployOperation) waitForExit(
-	ctx context.Context, cli Client, containerID string, timeout time.Duration,
-) error {
+	timeout := o.timeout()
 	pw := progress.ContextWriter(ctx)
 	eventID := cliprogress.PreDeployHookEventID(o.Spec.Name, o.MachineName)
 	pw.Event(progress.Waiting(eventID))
-
-	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-
-	var ctr *api.ServiceContainer
-	for {
-		select {
-		case <-timeoutCtx.Done():
-			// Stop the container on timeout or context cancellation. Detach from ctx so the container is stopped
-			// even if ctx is cancelled.
-			stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), preDeployStopTimeout)
-			_ = cli.StopContainer(stopCtx, o.ServiceID, containerID, container.StopOptions{})
-			cancelStop()
-
-			ctrID := containerID
-			if ctr != nil {
-				ctrID = fmt.Sprintf("%s/%s", o.Spec.Name, ctr.ShortID())
-			}
-			if ctx.Err() != nil {
-				// The parent context has been cancelled before the timeout.
-				pw.Event(progress.NewEvent(eventID, progress.Error, "Interrupted"))
-				return fmt.Errorf("pre-deploy hook container '%s': %w", ctrID, ctx.Err())
-			}
-			pw.Event(progress.NewEvent(eventID, progress.Error, fmt.Sprintf("Timeout (%s)", timeout)))
-			return &PreDeployHookError{
-				ServiceName: o.Spec.Name,
-				ContainerID: containerID,
-				MachineName: o.MachineName,
-				error: fmt.Errorf("pre-deploy hook container '%s' timed out after %s. "+
-					"It's stopped and available for inspection. View logs with 'uc logs %s'",
-					ctrID, timeout, o.Spec.Name),
-			}
-
-		case <-ticker.C:
-			mc, err := cli.InspectContainer(ctx, o.ServiceID, containerID)
-			if err != nil {
-				return fmt.Errorf("inspect pre-deploy hook container: %w", err)
-			}
-			ctr = &mc.Container
-
-			if ctr.State.Running {
-				if state, err := ctr.Container.HumanState(); err == nil {
-					pw.Event(progress.NewEvent(eventID, progress.Working, fmt.Sprintf("Waiting (%s)", state)))
-				}
-				continue
-			}
-
-			// Hook container has exited successfully.
-			if ctr.State.ExitCode == 0 {
-				pw.Event(progress.Event{
-					ID:     eventID,
-					Status: progress.Done,
-				})
-				return nil
-			}
-
-			pw.Event(progress.ErrorEvent(eventID))
-			ctrID := fmt.Sprintf("%s/%s", o.Spec.Name, ctr.ShortID())
-			return &PreDeployHookError{
-				ServiceName: o.Spec.Name,
-				ContainerID: containerID,
-				MachineName: o.MachineName,
-				error: fmt.Errorf("pre-deploy hook container '%s' failed with exit code: %d. "+
-					"It's stopped and available for inspection. View logs with 'uc logs %s'",
-					ctrID, ctr.State.ExitCode, o.Spec.Name),
-			}
-		}
+	code, err := cli.WaitForExit(waitCtx, resp.ID)
+	if err == nil && code == 0 {
+		pw.Event(progress.Event{ID: eventID, Status: progress.Done})
+		return nil
 	}
+	pw.Event(progress.ErrorEvent(eventID))
+	name := o.Spec.Name + "/" + stringid.TruncateID(resp.ID)
+	reason := fmt.Errorf("failed with exit code: %d", code)
+	if err != nil {
+		if waitCtx.Err() == nil {
+			return fmt.Errorf("wait for pre-deploy hook %s: %w", name, err)
+		}
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), preDeployStopTimeout)
+		defer stopCancel()
+		stopErr := cli.StopContainer(stopCtx, resp.ID, container.StopOptions{})
+		if ctx.Err() != nil {
+			return fmt.Errorf("pre-deploy hook %s: %w", name, errors.Join(ctx.Err(), stopErr))
+		}
+		reason = errors.Join(fmt.Errorf("timed out after %s: %w", timeout, waitCtx.Err()), stopErr)
+	}
+	return &PreDeployHookError{
+		ServiceName: o.Spec.Name, ContainerID: resp.ID, MachineName: o.MachineName,
+		error: fmt.Errorf("pre-deploy hook container '%s' %w. View logs with 'uc logs %s'", name, reason, o.Spec.Name),
+	}
+}
+
+func (o *RunPreDeployOperation) timeout() time.Duration {
+	if d := o.Spec.PreDeploy.Timeout; d != nil {
+		return *d
+	}
+	return DefaultPreDeployTimeout
 }
 
 func (o *RunPreDeployOperation) Format() string {
 	cmd := strings.Join(o.Spec.PreDeploy.Command, " ")
 
-	timeout := DefaultPreDeployTimeout
-	if o.Spec.PreDeploy.Timeout != nil {
-		timeout = *o.Spec.PreDeploy.Timeout
-	}
+	timeout := o.timeout()
 
 	prefix := tui.BoldGreen.Render("▶") + "   " +
 		tui.Faint.Render("run pre-deploy hook") + " " +
@@ -221,9 +123,4 @@ func (o *RunPreDeployOperation) Format() string {
 	}
 
 	return prefix + cmd + suffix
-}
-
-func (o *RunPreDeployOperation) String() string {
-	return fmt.Sprintf("RunPreDeployOperation[machine_id=%s service_id=%s cmd=%v]",
-		o.MachineID, o.ServiceID, o.Spec.PreDeploy.Command)
 }

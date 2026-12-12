@@ -22,21 +22,32 @@ import (
 
 type containerOwner struct {
 	*Client
-	machineID, machineName, service string
+	machineID   string
+	machineName string
+	serviceName string
 }
 
-// OnMachine binds the container operations to the destination selected by
-// the plan. Names are used only to label progress.
-func (cli *Client) OnMachine(id, name, service string) api.ContainerOperations {
-	return containerOwner{cli, id, name, service}
+// OnMachine sends container operations to the machine selected by the deployment plan.
+// The machine and service names are only used to display progress.
+func (cli *Client) OnMachine(machineID, machineName, serviceName string) api.ContainerOperations {
+	return containerOwner{
+		Client:      cli,
+		machineID:   machineID,
+		machineName: machineName,
+		serviceName: serviceName,
+	}
 }
 
-func (o containerOwner) CreateContainer(ctx context.Context, serviceID string, spec api.ServiceSpec) (api.CreateContainerResponse, error) {
-	return o.createServiceContainerWithPull(ctx, serviceID, spec, pb.CreateServiceContainerRequest_SERVICE)
+func (cli containerOwner) CreateContainer(
+	ctx context.Context, serviceID string, spec api.ServiceSpec,
+) (api.CreateContainerResponse, error) {
+	return cli.createServiceContainerWithPull(ctx, serviceID, spec, pb.CreateServiceContainerRequest_SERVICE)
 }
 
-func (o containerOwner) CreatePreDeployHookContainer(ctx context.Context, serviceID string, spec api.ServiceSpec) (api.CreateContainerResponse, error) {
-	return o.createServiceContainerWithPull(ctx, serviceID, spec, pb.CreateServiceContainerRequest_PRE_DEPLOY)
+func (cli containerOwner) CreatePreDeployHookContainer(
+	ctx context.Context, serviceID string, spec api.ServiceSpec,
+) (api.CreateContainerResponse, error) {
+	return cli.createServiceContainerWithPull(ctx, serviceID, spec, pb.CreateServiceContainerRequest_PRE_DEPLOY)
 }
 
 // createServiceContainerWithPull creates a regular or deployment hook container for the service
@@ -213,11 +224,16 @@ func toPullProgressEvent(jm jsonmessage.JSONMessage) *progress.Event {
 
 func (cli containerOwner) InspectContainer(ctx context.Context, id string) (api.MachineServiceContainer, error) {
 	ctr, err := cli.Docker.InspectServiceContainer(MachineContext(ctx, cli.machineID), id)
-	return api.MachineServiceContainer{MachineID: cli.machineID, MachineName: cli.machineName, Container: ctr}, err
+	return api.MachineServiceContainer{
+		MachineID:   cli.machineID,
+		MachineName: cli.machineName,
+		Container:   ctr,
+	}, err
 }
 
 func (cli containerOwner) target(ctx context.Context, id string) (context.Context, string) {
-	return MachineContext(ctx, cli.machineID), cliprogress.ContainerEventID(ctx, cli.service, id, cli.machineName)
+	eventID := cliprogress.ContainerEventID(ctx, cli.serviceName, id, cli.machineName)
+	return MachineContext(ctx, cli.machineID), eventID
 }
 
 func (cli containerOwner) StartContainer(ctx context.Context, id string) error {
@@ -324,19 +340,26 @@ func (cli containerOwner) WaitForExit(ctx context.Context, id string) (int64, er
 }
 
 // WaitContainerHealthy asks the owner to observe Docker until the deployment can advance.
-func (cli containerOwner) WaitContainerHealthy(ctx context.Context, id string, opts api.WaitContainerHealthyOptions) error {
+func (cli containerOwner) WaitContainerHealthy(
+	ctx context.Context, id string, opts api.WaitContainerHealthyOptions,
+) error {
 	ctx, event := cli.target(ctx, id)
 	monitor := api.DefaultHealthMonitorPeriod
 	if opts.MonitorPeriod != nil {
 		monitor = *opts.MonitorPeriod
 	}
+
 	pw := progress.ContextWriter(ctx)
 	pw.Event(progress.NewEvent(event, progress.Working, "Monitoring"))
-	_, err := cli.Docker.GRPCClient.WaitHealthy(ctx, &pb.HealthRequest{Id: id, MonitorNanos: int64(monitor)})
+	_, err := cli.Docker.GRPCClient.WaitHealthy(ctx, &pb.HealthRequest{
+		Id:           id,
+		MonitorNanos: int64(monitor),
+	})
 	if err != nil {
 		pw.Event(progress.ErrorMessageEvent(event, err.Error()))
 		return err
 	}
 	pw.Event(progress.Healthy(event))
+
 	return nil
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/containerd/errdefs"
 	"github.com/docker/compose/v2/pkg/progress"
 	"github.com/docker/docker/api/types/volume"
 	cliprogress "github.com/psviderski/uncloud/internal/cli/progress"
@@ -26,8 +25,7 @@ func (cli *Client) CreateVolume(
 	if err != nil {
 		return resp, fmt.Errorf("inspect machine '%s': %w", machineNameOrID, err)
 	}
-	// Proxy Docker gRPC requests to the selected machine.
-	ctx = ProxySingleMachineContext(ctx, machine.Machine.Id)
+	ctx = MachineContext(ctx, machine.Machine.Id)
 
 	pw := progress.ContextWriter(ctx)
 	eventID := cliprogress.VolumeEventID(opts.Name, machine.Machine.Name)
@@ -51,13 +49,14 @@ func (cli *Client) CreateVolume(
 // ListVolumes returns a list of all volumes on the cluster machines that match the filter.
 func (cli *Client) ListVolumes(ctx context.Context, filter *api.VolumeFilter) ([]api.MachineVolume, error) {
 	// Broadcast the volume list request to the specified machines in the filter or all machines if filter is nil.
-	var proxyMachines []string
+	var targets []string
 	if filter != nil {
-		proxyMachines = filter.Machines
+		targets = filter.Machines
 	}
 
-	listCtx := ProxyMachinesContext(ctx, proxyMachines)
-	machineVolumes, err := cli.Docker.ListVolumes(listCtx, volume.ListOptions{})
+	machineVolumes, err := onMachines(ctx, cli, targets, func(ctx context.Context) (volume.ListResponse, error) {
+		return cli.Docker.ListVolumes(ctx, volume.ListOptions{})
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -65,22 +64,17 @@ func (cli *Client) ListVolumes(ctx context.Context, filter *api.VolumeFilter) ([
 	var volumes []api.MachineVolume
 	// Process responses from all machines.
 	for _, mv := range machineVolumes {
-		if mv.Metadata == nil {
-			tui.PrintWarning("metadata is missing in response from unknown server")
-			continue
-		}
-
-		if err := mv.Metadata.Err(); err != nil {
+		if err := mv.Err; err != nil {
 			// TODO: return failed machines in the response.
-			tui.PrintWarning(fmt.Sprintf("failed to list volumes on machine '%s': %s", mv.Metadata.MachineName,
+			tui.PrintWarning(fmt.Sprintf("failed to list volumes on machine '%s': %s", mv.Machine.Name,
 				err))
 			continue
 		}
 
-		for _, vol := range mv.Response.Volumes {
+		for _, vol := range mv.Value.Volumes {
 			volumes = append(volumes, api.MachineVolume{
-				MachineID:   mv.Metadata.MachineId,
-				MachineName: mv.Metadata.MachineName,
+				MachineID:   mv.Machine.Id,
+				MachineName: mv.Machine.Name,
 				Volume:      *vol,
 			})
 		}
@@ -106,17 +100,13 @@ func (cli *Client) RemoveVolume(ctx context.Context, machineNameOrID, volumeName
 	if err != nil {
 		return fmt.Errorf("inspect machine '%s': %w", machineNameOrID, err)
 	}
-	// Proxy Docker gRPC requests to the selected machine.
-	ctx = ProxySingleMachineContext(ctx, machine.Machine.Id)
+	ctx = MachineContext(ctx, machine.Machine.Id)
 
 	pw := progress.ContextWriter(ctx)
 	eventID := cliprogress.VolumeEventID(volumeName, machine.Machine.Name)
 	pw.Event(progress.RemovingEvent(eventID))
 
 	if err = cli.Docker.RemoveVolume(ctx, volumeName, force); err != nil {
-		if errdefs.IsNotFound(err) {
-			return api.ErrNotFound
-		}
 		return err
 	}
 	pw.Event(progress.RemovedEvent(eventID))

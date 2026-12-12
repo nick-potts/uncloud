@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -14,7 +15,6 @@ import (
 	"github.com/psviderski/uncloud/internal/cli/completion"
 	"github.com/psviderski/uncloud/internal/secret"
 	"github.com/psviderski/uncloud/pkg/api"
-	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/spf13/cobra"
 )
 
@@ -170,20 +170,18 @@ func run(ctx context.Context, uncli *cli.CLI, opts runOptions) error {
 		}
 
 		return nil
-	}, uncli.ProgressOut(), fmt.Sprintf("Running service %s (%s mode)", spec.Name, spec.Mode))
+	}, uncli.ProgressOut(), fmt.Sprintf("Running service %s (%s mode)", cmp.Or(spec.Name, spec.Container.Image), spec.Mode))
 	if err != nil {
 		return err
 	}
 
-	svc, err := clusterClient.InspectService(ctx, resp.ID)
-	if err != nil {
-		return fmt.Errorf("inspect service: %w", err)
+	if spec.Name == "" {
+		fmt.Println("Created service", resp.Name)
 	}
-
-	endpoints := svc.Endpoints()
+	endpoints := resp.Endpoints
 	if len(endpoints) > 0 {
 		fmt.Println()
-		fmt.Printf("%s endpoints:\n", svc.Name)
+		fmt.Printf("%s endpoints:\n", resp.Name)
 		for _, endpoint := range endpoints {
 			fmt.Printf(" • %s\n", endpoint)
 		}
@@ -299,14 +297,6 @@ func prepareServiceSpec(opts runOptions) (api.ServiceSpec, error) {
 
 	if err = spec.Validate(); err != nil {
 		return spec, fmt.Errorf("invalid service configuration: %w", err)
-	}
-
-	// Generate a service name if not specified to be able to include it in the progress title.
-	if spec.Name == "" {
-		spec.Name, err = deploy.GenerateServiceName(spec.Container.Image)
-		if err != nil {
-			return spec, fmt.Errorf("generate service name: %w", err)
-		}
 	}
 
 	return spec, err

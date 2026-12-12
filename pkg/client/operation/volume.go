@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/docker/docker/api/types/volume"
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/psviderski/uncloud/pkg/api"
 )
@@ -22,18 +21,7 @@ func (o *CreateVolumeOperation) Execute(ctx context.Context, cli Client) error {
 		return fmt.Errorf("invalid volume type: '%s', expected '%s'", o.VolumeSpec.Type, api.VolumeTypeVolume)
 	}
 
-	opts := volume.CreateOptions{
-		Name: o.VolumeSpec.DockerVolumeName(),
-	}
-	if o.VolumeSpec.VolumeOptions != nil {
-		if o.VolumeSpec.VolumeOptions.Driver != nil {
-			opts.Driver = o.VolumeSpec.VolumeOptions.Driver.Name
-			opts.DriverOpts = o.VolumeSpec.VolumeOptions.Driver.Options
-		}
-		opts.Labels = o.VolumeSpec.VolumeOptions.Labels
-	}
-
-	if _, err := cli.CreateVolume(ctx, o.MachineID, opts); err != nil {
+	if _, err := cli.CreateVolume(ctx, o.MachineID, o.VolumeSpec.DockerCreateOptions()); err != nil {
 		return fmt.Errorf("create volume: %w", err)
 	}
 
@@ -46,9 +34,4 @@ func (o *CreateVolumeOperation) Format() string {
 		tui.NameStyle.Render(o.VolumeSpec.DockerVolumeName()),
 		tui.Faint.Render("on"),
 		o.MachineName)
-}
-
-func (o *CreateVolumeOperation) String() string {
-	return fmt.Sprintf("CreateVolumeOperation[machine_id=%s volume=%s]",
-		o.MachineID, o.VolumeSpec.DockerVolumeName())
 }

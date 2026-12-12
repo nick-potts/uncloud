@@ -2,13 +2,11 @@ package compose
 
 import (
 	"context"
-	"fmt"
-	"strconv"
+	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
 	"github.com/psviderski/uncloud/internal/cli/tui"
-	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/psviderski/uncloud/pkg/client/operation"
 )
@@ -22,6 +20,30 @@ type Plan struct {
 // IsEmpty returns true if the plan has no volume or service operations.
 func (p *Plan) IsEmpty() bool {
 	return len(p.Volumes) == 0 && len(p.Services) == 0
+}
+
+// ImageTargets lists the machines that will create a container from each
+// image. A resumed container already owns its image on the destination.
+func (p Plan) ImageTargets() map[string][]string {
+	targets := make(map[string][]string)
+	for _, service := range p.Services {
+		image := service.Spec.Container.Image
+		for _, op := range service.Operations {
+			var id string
+			switch op := op.(type) {
+			case *operation.RunContainerOperation:
+				if op.CreatedID == "" {
+					id = op.MachineID
+				}
+			case *operation.RunPreDeployOperation:
+				id = op.MachineID
+			}
+			if id != "" && !slices.Contains(targets[image], id) {
+				targets[image] = append(targets[image], id)
+			}
+		}
+	}
+	return targets
 }
 
 // Format renders the entire deployment plan as a styled tree with a summary footer.
@@ -55,70 +77,7 @@ func (p *Plan) Format() string {
 
 // formatSummary counts all operations across the plan and renders the summary footer.
 func (p *Plan) formatSummary() string {
-	var createCount, startFirstCount, stopFirstCount, updateCount, removeCount int
-	machines := make(map[string]struct{})
-
-	for _, op := range p.Volumes {
-		machines[op.MachineID] = struct{}{}
-		createCount++
-	}
-
-	for _, svcPlan := range p.Services {
-		for _, op := range svcPlan.Operations {
-			switch o := op.(type) {
-			case *operation.RunContainerOperation:
-				machines[o.MachineID] = struct{}{}
-				createCount++
-			case *operation.ReplaceContainerOperation:
-				machines[o.MachineID] = struct{}{}
-				if o.Order == api.UpdateOrderStopFirst {
-					stopFirstCount++
-				} else {
-					startFirstCount++
-				}
-			case *operation.UpdateContainerOperation:
-				machines[o.MachineID] = struct{}{}
-				updateCount++
-			case *operation.RemoveContainerOperation:
-				machines[o.MachineID] = struct{}{}
-				removeCount++
-			case *operation.StopContainerOperation:
-				// Stop operations aren't counted because a later operation in the plan removes the stopped container.
-				machines[o.MachineID] = struct{}{}
-			}
-		}
-	}
-
-	var parts []string
-	if createCount > 0 {
-		parts = append(parts,
-			tui.BoldGreen.Render(strconv.Itoa(createCount))+" "+tui.Green.Render("create"))
-	}
-	if startFirstCount > 0 {
-		parts = append(parts,
-			tui.BoldGreen.Render(strconv.Itoa(startFirstCount))+" "+tui.Green.Render("replace (start-first)"))
-	}
-	if stopFirstCount > 0 {
-		parts = append(parts,
-			tui.BoldYellow.Render(strconv.Itoa(stopFirstCount))+" "+tui.Yellow.Render("replace (stop-first)"))
-	}
-	if updateCount > 0 {
-		parts = append(parts,
-			tui.BoldYellow.Render(strconv.Itoa(updateCount))+" "+tui.Yellow.Render("update (in place)"))
-	}
-	if removeCount > 0 {
-		parts = append(parts,
-			tui.BoldRed.Render(strconv.Itoa(removeCount))+" "+tui.Red.Render("remove"))
-	}
-
-	machinesWord := "machines"
-	if len(machines) == 1 {
-		machinesWord = "machine"
-	}
-	parts = append(parts, fmt.Sprintf("across %s %s", tui.Bold.Render(strconv.Itoa(len(machines))), machinesWord))
-
-	sep := " " + tui.Faint.Render("·") + " "
-	return strings.Join(parts, sep)
+	return deploy.FormatComposeSummary(p.Volumes, p.Services)
 }
 
 // Execute runs all volume operations followed by all service operations.

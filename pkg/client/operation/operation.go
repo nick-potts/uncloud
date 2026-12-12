@@ -13,11 +13,11 @@ type Operation interface {
 	Execute(ctx context.Context, cli Client) error
 	// Format returns a human-readable representation of the operation.
 	Format() string
-	String() string
 }
 
 // Client defines the interface required to execute cluster operations.
 type Client interface {
 	api.ContainerClient
 	api.VolumeClient
+	DrainBackend(ctx context.Context, oldID string, replacement api.MachineServiceContainer, proxies []string) error
 }

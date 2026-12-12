@@ -19,21 +19,23 @@ type Client interface {
 }
 
 type ContainerClient interface {
-	CreateContainer(
-		ctx context.Context, serviceID string, spec ServiceSpec, machineID string,
-	) (CreateContainerResponse, error)
-	CreatePreDeployHookContainer(
-		ctx context.Context, serviceID string, spec ServiceSpec, machineID string,
-	) (CreateContainerResponse, error)
+	// OnMachine binds operations on full container IDs to their known owner.
+	OnMachine(machineID, machineName, serviceName string) ContainerOperations
 	ExecContainer(ctx context.Context, serviceNameOrID, containerNameOrID string, config ExecOptions) (int, error)
-	InspectContainer(ctx context.Context, serviceNameOrID, containerNameOrID string) (MachineServiceContainer, error)
-	StartContainer(ctx context.Context, serviceNameOrID, containerNameOrID string) error
-	StopContainer(ctx context.Context, serviceNameOrID, containerNameOrID string, opts container.StopOptions) error
-	RemoveContainer(ctx context.Context, serviceNameOrID, containerNameOrID string, opts container.RemoveOptions) error
-	UpdateContainer(ctx context.Context, serviceNameOrID, containerNameOrID string, opts UpdateContainerOptions) error
-	WaitContainerHealthy(
-		ctx context.Context, serviceNameOrID, containerNameOrID string, opts WaitContainerHealthyOptions,
-	) error
+}
+
+// ContainerOperations addresses a single owner. Use the full Docker ID from
+// the plan or the preceding create, even when the entry has disappeared.
+type ContainerOperations interface {
+	CreateContainer(ctx context.Context, serviceID string, spec ServiceSpec) (CreateContainerResponse, error)
+	CreatePreDeployHookContainer(ctx context.Context, serviceID string, spec ServiceSpec) (CreateContainerResponse, error)
+	InspectContainer(ctx context.Context, id string) (MachineServiceContainer, error)
+	StartContainer(ctx context.Context, id string) error
+	WaitContainerHealthy(ctx context.Context, id string, opts WaitContainerHealthyOptions) error
+	WaitForExit(ctx context.Context, id string) (int64, error)
+	StopContainer(ctx context.Context, id string, opts container.StopOptions) error
+	RemoveContainer(ctx context.Context, id string, opts container.RemoveOptions) error
+	UpdateContainer(ctx context.Context, id string, opts UpdateContainerOptions) error
 }
 
 type DNSClient interface {
@@ -41,8 +43,6 @@ type DNSClient interface {
 }
 
 type ImageClient interface {
-	InspectImage(ctx context.Context, id string) ([]MachineImage, error)
-	InspectRemoteImage(ctx context.Context, id string) ([]MachineRemoteImage, error)
 	ListImages(ctx context.Context, filter ImageFilter) ([]MachineImages, error)
 	RemoveImage(ctx context.Context, image string, opts RemoveImageOptions) ([]MachineImageRemoval, error)
 }
@@ -56,7 +56,7 @@ type LogsClient interface {
 
 type MachineClient interface {
 	InspectMachine(ctx context.Context, id string) (*pb.MachineMember, error)
-	ListMachines(ctx context.Context, filter *MachineFilter) (MachineMembersList, error)
+	ListMachines(ctx context.Context, namesOrIDs []string) (MachineMembersList, error)
 	UpdateMachine(ctx context.Context, nameOrID string, req *pb.UpdateMachineRequest) (*pb.MachineInfo, error)
 	RenameMachine(ctx context.Context, nameOrID, newName string) (*pb.MachineInfo, error)
 }
@@ -73,4 +73,12 @@ type VolumeClient interface {
 	CreateVolume(ctx context.Context, machineNameOrID string, opts volume.CreateOptions) (MachineVolume, error)
 	ListVolumes(ctx context.Context, filter *VolumeFilter) ([]MachineVolume, error)
 	RemoveVolume(ctx context.Context, machineNameOrID, volumeName string, force bool) error
+}
+
+// Result is one machine's answer to an operation issued to multiple machines.
+// Machine identifies the destination even when the call failed.
+type Result[T any] struct {
+	Machine *pb.MachineInfo
+	Value   T
+	Err     error
 }

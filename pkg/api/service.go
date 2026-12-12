@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"regexp"
@@ -14,8 +13,9 @@ import (
 	"github.com/distribution/reference"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/psviderski/uncloud/api/pb"
 )
+
+const CaddyServiceName = "caddy"
 
 const (
 	ServiceModeReplicated = "replicated"
@@ -572,8 +572,9 @@ type UpdateConfig struct {
 }
 
 type RunServiceResponse struct {
-	ID   string
-	Name string
+	Endpoints []string
+	ID        string
+	Name      string
 }
 
 type Service struct {
@@ -645,7 +646,7 @@ func (s *Service) Spec() ServiceSpec {
 	return spec
 }
 
-// MachineIDs returns a list of unique machine IDs where the service containers are running.
+// MachineIDs includes each owner once, even when its containers have stopped.
 func (s *Service) MachineIDs() []string {
 	ids := mapset.NewSet[string]()
 	for _, mc := range s.Containers {
@@ -656,85 +657,56 @@ func (s *Service) MachineIDs() []string {
 }
 
 // Images returns a sorted list of unique images used by the service containers.
-func (s *Service) Images() []string {
+func (s *ServiceStatus) Images() []string {
 	images := make(map[string]struct{})
 	for _, ctr := range s.Containers {
-		images[ctr.Container.Config.Image] = struct{}{}
+		images[ctr.Image] = struct{}{}
 	}
 	return slices.Sorted(maps.Keys(images))
 }
 
 // Endpoints returns the exposed HTTP and HTTPS endpoints of the service.
-func (s *Service) Endpoints() []string {
-	endpoints := make(map[string]struct{})
-
-	// Container specs may differ between containers in the same service, e.g. during a rolling update,
-	// so we need to collect all unique endpoints.
+func (s *ServiceStatus) Endpoints() []string {
+	var ports []PortSpec
 	for _, ctr := range s.Containers {
-		ports, err := ctr.Container.ServicePorts()
-		if err != nil {
+		if exposed, err := ParseServicePorts(ctr.Ports); err == nil {
+			ports = append(ports, exposed...)
+		}
+	}
+	return (ServiceSpec{Ports: ports}).Endpoints()
+}
+
+// Endpoints lists the HTTP and HTTPS URLs of a resolved service.
+func (s ServiceSpec) Endpoints() []string {
+	endpoints := make(map[string]struct{})
+	for _, port := range s.Ports {
+		protocol := ""
+		switch port.Protocol {
+		case ProtocolHTTP:
+			protocol = "http"
+		case ProtocolHTTPS:
+			protocol = "https"
+		default:
 			continue
 		}
 
-		for _, port := range ports {
-			protocol := ""
-			switch port.Protocol {
-			case ProtocolHTTP:
-				protocol = "http"
-			case ProtocolHTTPS:
-				protocol = "https"
-			default:
-				continue
-			}
-
-			if port.Hostname == "" {
-				// There shouldn't be http(s) ports without a hostname but just in case ignore them.
-				continue
-			}
-
-			endpoint := fmt.Sprintf("%s://%s", protocol, port.Hostname)
-			if port.PublishedPort != 0 {
-				// For non-standard ports (80/443), include the port in the URL.
-				if !(port.Protocol == ProtocolHTTP && port.PublishedPort == 80) &&
-					!(port.Protocol == ProtocolHTTPS && port.PublishedPort == 443) {
-					endpoint += fmt.Sprintf(":%d", port.PublishedPort)
-				}
-			}
-
-			endpoint += fmt.Sprintf(" → :%d", port.ContainerPort)
-			endpoints[endpoint] = struct{}{}
+		if port.Hostname == "" {
+			// There shouldn't be http(s) ports without a hostname but just in case ignore them.
+			continue
 		}
+
+		endpoint := fmt.Sprintf("%s://%s", protocol, port.Hostname)
+		if port.PublishedPort != 0 {
+			// For non-standard ports (80/443), include the port in the URL.
+			if !(port.Protocol == ProtocolHTTP && port.PublishedPort == 80) &&
+				!(port.Protocol == ProtocolHTTPS && port.PublishedPort == 443) {
+				endpoint += fmt.Sprintf(":%d", port.PublishedPort)
+			}
+		}
+
+		endpoint += fmt.Sprintf(" → :%d", port.ContainerPort)
+		endpoints[endpoint] = struct{}{}
 	}
 
 	return slices.Sorted(maps.Keys(endpoints))
-}
-
-func ServiceFromProto(s *pb.Service) (Service, error) {
-	var err error
-	containers := make([]MachineServiceContainer, len(s.Containers))
-	for i, sc := range s.Containers {
-		containers[i], err = machineContainerFromProto(sc)
-		if err != nil {
-			return Service{}, err
-		}
-	}
-
-	return Service{
-		ID:         s.Id,
-		Name:       s.Name,
-		Mode:       s.Mode,
-		Containers: containers,
-	}, nil
-}
-
-func machineContainerFromProto(sc *pb.Service_Container) (MachineServiceContainer, error) {
-	var c Container
-	if err := json.Unmarshal(sc.Container, &c); err != nil {
-		return MachineServiceContainer{}, fmt.Errorf("unmarshal container: %w", err)
-	}
-
-	return MachineServiceContainer{
-		MachineID: sc.MachineId,
-		Container: ServiceContainer{Container: c},
-	}, nil
 }

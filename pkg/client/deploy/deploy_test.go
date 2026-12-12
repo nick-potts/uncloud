@@ -32,7 +32,7 @@ func TestServicePlan_FormatSummary(t *testing.T) {
 			ops: []operation.Operation{
 				&operation.StopContainerOperation{MachineID: "m-1"},
 				&operation.StopContainerOperation{MachineID: "m-1"},
-				&operation.ReplaceContainerOperation{MachineID: "m-1", Order: api.UpdateOrderStopFirst},
+				&operation.RunContainerOperation{Replaces: &api.ServiceContainer{}, MachineID: "m-1", Order: api.UpdateOrderStopFirst},
 				&operation.RemoveContainerOperation{MachineID: "m-1"},
 			},
 			expected: "1 replace (stop-first) · 1 remove · across 1 machine",
@@ -41,12 +41,13 @@ func TestServicePlan_FormatSummary(t *testing.T) {
 			name: "all operation types",
 			ops: []operation.Operation{
 				&operation.RunContainerOperation{MachineID: "m-1"},
-				&operation.ReplaceContainerOperation{MachineID: "m-1", Order: api.UpdateOrderStartFirst},
-				&operation.ReplaceContainerOperation{MachineID: "m-2", Order: api.UpdateOrderStopFirst},
+				&operation.RunContainerOperation{MachineID: "m-1", CreatedID: "existing"},
+				&operation.RunContainerOperation{Replaces: &api.ServiceContainer{}, MachineID: "m-1", Order: api.UpdateOrderStartFirst},
+				&operation.RunContainerOperation{Replaces: &api.ServiceContainer{}, MachineID: "m-2", Order: api.UpdateOrderStopFirst},
 				&operation.UpdateContainerOperation{MachineID: "m-2"},
 				&operation.RemoveContainerOperation{MachineID: "m-3"},
 			},
-			expected: "1 create · 1 replace (start-first) · 1 replace (stop-first) · 1 update (in place) · 1 remove · " +
+			expected: "1 create · 1 resume · 1 replace (start-first) · 1 replace (stop-first) · 1 update (in place) · 1 remove · " +
 				"across 3 machines",
 		},
 	}
@@ -89,11 +90,11 @@ func TestServicePlan_Format(t *testing.T) {
 		return s
 	}
 	replaceFrom := func(old api.ServiceSpec) func(api.ServiceSpec) []operation.Operation {
-		return func(new api.ServiceSpec) []operation.Operation {
-			return []operation.Operation{&operation.ReplaceContainerOperation{
-				Spec:         new,
-				MachineName:  "machine-1",
-				OldContainer: newContainer(old),
+		return func(target api.ServiceSpec) []operation.Operation {
+			return []operation.Operation{&operation.RunContainerOperation{
+				Spec:        target,
+				MachineName: "machine-1",
+				Replaces:    new(newContainer(old)),
 			}}
 		}
 	}
@@ -180,8 +181,8 @@ func TestServicePlan_Format(t *testing.T) {
 			name:         "new service with caddy config",
 			isNewService: true,
 			spec:         withCaddy("{\n\tstorage uncloud\n}"),
-			ops: func(new api.ServiceSpec) []operation.Operation {
-				return []operation.Operation{&operation.RunContainerOperation{Spec: new, MachineName: "machine-1"}}
+			ops: func(target api.ServiceSpec) []operation.Operation {
+				return []operation.Operation{&operation.RunContainerOperation{Spec: target, MachineName: "machine-1"}}
 			},
 			expected: []string{
 				"+ create service web",
@@ -199,8 +200,8 @@ func TestServicePlan_Format(t *testing.T) {
 				s.Replicas = 3
 				return s
 			}(),
-			ops: func(new api.ServiceSpec) []operation.Operation {
-				return []operation.Operation{&operation.RunContainerOperation{Spec: new, MachineName: "machine-1"}}
+			ops: func(target api.ServiceSpec) []operation.Operation {
+				return []operation.Operation{&operation.RunContainerOperation{Spec: target, MachineName: "machine-1"}}
 			},
 			expected: []string{
 				"+ create service web",
@@ -236,11 +237,11 @@ func TestServicePlan_Format(t *testing.T) {
 		{
 			name: "container labels changed with image on replace",
 			spec: spec("nginx:1.26", nil, map[string]string{"proxy": "on"}),
-			ops: func(new api.ServiceSpec) []operation.Operation {
-				return []operation.Operation{&operation.ReplaceContainerOperation{
-					Spec:         new,
-					MachineName:  "machine-1",
-					OldContainer: newContainer(spec("nginx:1.25", nil, map[string]string{"proxy": "off"})),
+			ops: func(target api.ServiceSpec) []operation.Operation {
+				return []operation.Operation{&operation.RunContainerOperation{
+					Spec:        target,
+					MachineName: "machine-1",
+					Replaces:    new(newContainer(spec("nginx:1.25", nil, map[string]string{"proxy": "off"}))),
 				}}
 			},
 			expected: []string{
@@ -255,11 +256,11 @@ func TestServicePlan_Format(t *testing.T) {
 		{
 			name: "no label blocks when labels are the same",
 			spec: spec("nginx:1.26", map[string]string{}, map[string]string{"proxy": "on"}),
-			ops: func(new api.ServiceSpec) []operation.Operation {
-				return []operation.Operation{&operation.ReplaceContainerOperation{
-					Spec:         new,
-					MachineName:  "machine-1",
-					OldContainer: newContainer(spec("nginx:1.25", nil, map[string]string{"proxy": "on"})),
+			ops: func(target api.ServiceSpec) []operation.Operation {
+				return []operation.Operation{&operation.RunContainerOperation{
+					Spec:        target,
+					MachineName: "machine-1",
+					Replaces:    new(newContainer(spec("nginx:1.25", nil, map[string]string{"proxy": "on"}))),
 				}}
 			},
 			expected: []string{
@@ -272,16 +273,16 @@ func TestServicePlan_Format(t *testing.T) {
 		{
 			name: "replaced container determines old spec over updated one",
 			spec: spec("nginx:1.26", map[string]string{"team": "platform"}, nil),
-			ops: func(new api.ServiceSpec) []operation.Operation {
+			ops: func(target api.ServiceSpec) []operation.Operation {
 				return []operation.Operation{
 					&operation.UpdateContainerOperation{
 						MachineName: "machine-1",
 						Container:   newContainer(spec("nginx:1.26", map[string]string{"team": "backend"}, nil)),
 					},
-					&operation.ReplaceContainerOperation{
-						Spec:         new,
-						MachineName:  "machine-2",
-						OldContainer: newContainer(spec("nginx:1.25", map[string]string{"team": "backend"}, nil)),
+					&operation.RunContainerOperation{
+						Spec:        target,
+						MachineName: "machine-2",
+						Replaces:    new(newContainer(spec("nginx:1.25", map[string]string{"team": "backend"}, nil))),
 					},
 				}
 			},
@@ -372,8 +373,8 @@ func TestServicePlan_Format(t *testing.T) {
 			name:         "new service with labels",
 			isNewService: true,
 			spec:         spec("nginx:1.25", map[string]string{"team": "platform"}, map[string]string{"proxy": "on"}),
-			ops: func(new api.ServiceSpec) []operation.Operation {
-				return []operation.Operation{&operation.RunContainerOperation{Spec: new, MachineName: "machine-1"}}
+			ops: func(target api.ServiceSpec) []operation.Operation {
+				return []operation.Operation{&operation.RunContainerOperation{Spec: target, MachineName: "machine-1"}}
 			},
 			expected: []string{
 				"+ create service web",
@@ -403,4 +404,13 @@ func TestServicePlan_Format(t *testing.T) {
 			assert.Equal(t, tt.expected, lines)
 		})
 	}
+}
+
+func TestDeploymentRefusesMixedLegacyCaddyStorage(t *testing.T) {
+	spec := api.ServiceSpec{Name: "caddy", Mode: api.ServiceModeGlobal, Container: api.ContainerSpec{Image: "caddy:2"}}
+	svc := api.Service{Name: spec.Name, Mode: spec.Mode, Containers: make([]api.MachineServiceContainer, 2)}
+	svc.Containers[0].Container.ServiceSpec = spec
+	svc.Containers[1].Container.ServiceSpec = spec
+	svc.Containers[1].Container.ServiceSpec.Caddy = &api.CaddySpec{Config: "{\n storage uncloud\n}"}
+	assert.ErrorContains(t, validateUpdate(&svc, spec), "existing service caddy")
 }
