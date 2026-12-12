@@ -15,22 +15,35 @@ import (
 
 const NetworkName = api.DockerNetworkName
 
-// Subscribe before the first scan. Docker can lose events, so each reconnect
-// and periodic refresh rebuilds the owner's view from scratch.
+// WatchAndSyncContainers publishes this machine's containers when Docker reports a change.
 func (s *Service) WatchAndSyncContainers(ctx context.Context, st *store.Store, refreshProfile func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	changes, failures := s.Client.Events(ctx, events.ListOptions{Filters: filters.NewArgs(
-		filters.Arg("type", string(events.ContainerEventType)), filters.Arg("label", api.LabelManaged),
-		filters.Arg("event", "start"), filters.Arg("event", "die"), filters.Arg("event", "destroy"),
-		filters.Arg("event", "pause"), filters.Arg("event", "unpause"), filters.Arg("event", "health_status"),
-	)})
-	repair := time.NewTicker(30 * time.Second)
-	defer repair.Stop()
-	var inventory []api.Replica
-	var id string
+
+	opts := events.ListOptions{
+		Filters: filters.NewArgs(
+			filters.Arg("type", string(events.ContainerEventType)),
+			filters.Arg("label", api.LabelManaged),
+			filters.Arg("event", "start"),
+			filters.Arg("event", "die"),
+			filters.Arg("event", "destroy"),
+			filters.Arg("event", "pause"),
+			filters.Arg("event", "unpause"),
+			filters.Arg("event", "health_status"),
+		),
+	}
+	// Subscribe before the first scan so we don't miss changes during it.
+	changes, failures := s.Client.Events(ctx, opts)
+	// Docker can drop events. Periodically rebuild the inventory from scratch.
+	refresh := time.NewTicker(30 * time.Second)
+	defer refresh.Stop()
+
+	var (
+		inventory   []api.Replica
+		containerID string
+	)
 	for {
-		if id == "" {
+		if containerID == "" {
 			refreshProfile()
 			current, err := s.ListServiceContainers(ctx)
 			if err != nil {
@@ -43,11 +56,13 @@ func (s *Service) WatchAndSyncContainers(ctx context.Context, st *store.Store, r
 		} else {
 			// Events identify the changed container. Docker decides its current
 			// state, including whether it has since been removed.
-			ctr, err := s.InspectServiceContainer(ctx, id)
+			ctr, err := s.InspectServiceContainer(ctx, containerID)
 			if err != nil && !errdefs.IsNotFound(err) {
 				return err
 			}
-			inventory = slices.DeleteFunc(inventory, func(r api.Replica) bool { return r.ID == id })
+			inventory = slices.DeleteFunc(inventory, func(replica api.Replica) bool {
+				return replica.ID == containerID
+			})
 			if err == nil {
 				inventory = append(inventory, ctr.Replica())
 			}
@@ -55,16 +70,17 @@ func (s *Service) WatchAndSyncContainers(ctx context.Context, st *store.Store, r
 		if err := st.PublishContainers(ctx, inventory); err != nil {
 			return err
 		}
+
 		select {
 		case <-ctx.Done():
 			return nil
 		case err := <-failures:
 			return fmt.Errorf("Docker event stream ended: %w", err)
 		case event := <-changes:
-			id = event.Actor.ID
-		case id = <-s.created:
-		case <-repair.C:
-			id = ""
+			containerID = event.Actor.ID
+		case containerID = <-s.created:
+		case <-refresh.C:
+			containerID = ""
 		}
 	}
 }
