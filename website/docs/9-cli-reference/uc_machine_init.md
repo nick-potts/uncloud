@@ -12,7 +12,7 @@ is specified, which assumes they are already installed and running.
 
 Connection methods:
   [ssh://]user@host   - Use system 'ssh' command with full SSH config support (default, no prefix required)
-  ssh+go://user@host  - Use Go's built-in SSH library
+  ssh+go://user@host  - Alias for the system ssh command
 
 ```
 uc machine init [schema://]USER@HOST[:PORT] [flags]

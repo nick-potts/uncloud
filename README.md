@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> This branch requires matching `uc`, `uncloudd` and `post` binaries. See [Building](HACKING.md#building).
+> Use fresh hosts. Existing clusters and Caddy's `storage uncloud` configuration have no in-place upgrade path.
+
 <div align="center">
   <img src="./website/landing/images/logo-title.svg#gh-light-mode-only" alt="Uncloud logo"/>
   <img src="./website/landing/images/logo-title-dark.svg#gh-dark-mode-only" alt="Uncloud logo"/>
@@ -16,9 +20,8 @@ cloud VMs and bare metal with minimised cluster management overhead. It creates 
 your Docker hosts and provides automatic service discovery, load balancing, ingress with HTTPS, and simple CLI commands
 to manage your apps.
 
-Unlike traditional orchestrators, there's no central control plane and quorum to maintain. Each machine maintains a
-synchronised copy of the cluster state through peer-to-peer communication, keeping cluster operations functional even if
-some machines go offline.
+Each machine publishes its own service status and keeps the last update from its peers. You can connect through any
+reachable member. The CLI talks directly to the machines that run your workloads.
 
 Uncloud is the solution for developers who want the flexibility of self-hosted infrastructure without the operational
 complexity of Kubernetes.
@@ -29,10 +32,10 @@ complexity of Kubernetes.
   regardless of location or provider.
 * **Docker Compose**: Familiar [Docker Compose](https://compose-spec.io/) format for defining services and volumes. No
   need to learn a new bespoke DSL.
-* **Zero-downtime deployments**: Rolling updates without service interruption. Automatic rollback on failure is coming
-  soon.
-* **[Unregistry](https://github.com/psviderski/unregistry) integration**: Build and push your Docker images directly to
-  your machines without an external registry. It will transfer only the missing layers, making it fast and efficient.
+* **Rolling deployments**: Start a replacement and check its health before retiring a healthy replica. For routed
+  services, Uncloud also checks the required ingress configurations.
+* **Direct image transfer**: Build locally and send images to the selected machines. Compatible Docker stores reuse
+  layers they already have.
 * **Service discovery**: Built-in DNS server resolves service names to container IPs.
 * **Persistent storage**: Run stateful services with Docker volumes managed across machines.
 * **Zero-config private network**: Automatic WireGuard mesh with peer discovery and NAT traversal. Containers get unique
@@ -42,12 +45,9 @@ complexity of Kubernetes.
   model and troubleshooting.
 * **Managed DNS**: Automatic DNS records `*.xxxxxx.uncld.dev` for services with public access via managed
   [Uncloud DNS](https://github.com/psviderski/uncloud-dns) service.
-* **Automatic HTTPS**: Built-in Caddy reverse proxy handles TLS certificate provisioning and renewal using Let's
-  Encrypt.
-* **Cluster storage for TLS certificates**: [Cluster storage](https://github.com/unlabs-dev/caddy-uncloud) for Caddy
-  shares certificates and ACME challenge tokens across machines and coordinates issuance.
+* **Automatic HTTPS**: Each Caddy host stores its own certificates. Peers can forward HTTP-01 challenges.
 * **Docker-like CLI**: Familiar commands for managing both infrastructure and applications.
-* **Remote management**: Control your entire infrastructure through SSH access to any single machine in the cluster.
+* **Remote management**: Use SSH for setup and an operator key for subsequent commands.
 
 ## 🎬 Quick demo
 
@@ -190,15 +190,10 @@ DNS records updated to use only the internet-reachable machines running caddy se
   *.xuw3xd.cluster.uncloud.run  A → 152.67.101.197
 ```
 
-1. The CLI SSHs into the machine and installs Docker and the `uncloudd` machine daemon, managed by systemd.
-2. Generates a unique WireGuard key pair, allocates a dedicated subnet `10.210.0.0/24` for the machine and its
-   containers, and configures `uncloudd` accordingly. All subsequent communication happens with `uncloudd`
-   through its gRPC API over SSH.
-3. Configures and starts [corrosion](https://github.com/superfly/corrosion), a CRDT-based distributed SQLite database to
-   share cluster state between machines, as a Docker container managed by `uncloudd`.
-4. Creates a Docker bridge network connected to the WireGuard interface.
-5. This machine becomes an entry point for the newly created cluster. Its address is stored as a connection info in the
-   cluster config at `~/.config/uncloud/config.yaml` on your local machine.
+1. The CLI uses SSH to install Docker, `uncloudd` and the Waypost helper.
+2. The machine creates its own keys. The CLI signs a directory assigning it the first subnet, `10.210.0.0/24`.
+3. The machine connects its Docker bridge to WireGuard and publishes its observations through Waypost.
+4. The CLI saves the operator identity beside the local cluster config. Keep that identity private.
 
 **When you add another machine:**
 
@@ -239,19 +234,9 @@ oracle-vm        Up      10.210.0.1/24   152.67.101.197   10.0.0.95:51820, 152.6
 hetzner-server   Up      10.210.1.1/24   5.223.45.199     5.223.45.199:51820, [2a01:4ff:2f0:128b::1]:51820
 ```
 
-1. The second machine gets provisioned just like the first. A non-root SSH user will need `sudo` access.
-2. Allocates a new subnet `10.210.1.0/24` for the second machine and its containers.
-3. Registers the second machine in the cluster state and exchanges WireGuard keys with the first machine.
-4. Both machines establish a WireGuard tunnel between each other, allowing Docker containers connected to the bridge
-   network to communicate directly across machines.
-5. Configures and starts the `uncloud-corrosion` container on the second machine to sync the cluster state.
-6. The second machine is added as an alternative entry point in the cluster config.
-7. If one of the machines goes offline, the other machine can still be used by `uc` to connect and run cluster
-   operations.
-
-If one more machine is added, the process repeats with a new subnet. The new machine needs to establish a WireGuard
-connection with only one of the existing machines. Other machines will learn about it through the shared cluster state
-and automatically establish a WireGuard tunnel with it.
+1. The CLI provisions the second machine over SSH and allocates its subnet from the signed directory.
+2. The CLI signs the updated directory and gives the new machine an invitation.
+3. The machines learn about one another and establish WireGuard connectivity for their containers.
 
 **When you run a service:**
 
@@ -266,21 +251,12 @@ my-app-1b3b endpoints:
  • https://my-app-1b3b.xuw3xd.cluster.uncloud.run → :8000
 ```
 
-1. CLI picks a machine to run your container.
-2. `uncloudd` that the CLI communicates with uses [`grpc-proxy`](https://github.com/siderolabs/grpc-proxy) to forward
-   the request to the target machine to launch a container there.
-3. `uncloudd` on the target machine starts the Docker container in the bridge network and stores its info in the
-   cluster's distributed state.
-4. The container gets a cluster-unique IP address from the bridge network (in the `10.210.X.2-254` range) and becomes
-   accessible from other machines in the cluster.
-5. Caddy reverse proxy which runs in [`global`](https://github.com/compose-spec/compose-spec/blob/main/deploy.md#mode)
-   mode on each machine watches the cluster state for new services and updates its configuration to route traffic to the
-   new container.
+1. The CLI contacts a member, inspects the relevant services on their owners and plans placement.
+2. The CLI calls the selected machine directly. The machine starts the container and stores its specification locally.
+3. Peers use the owner's observations to update DNS, Caddy and service listings.
 
-Look ma, no control plane or master nodes to maintain! Just a simple overlay network and eventually consistent state
-sync that lets machines work together. Want to check on things or make changes? Connect to any machine either implicitly
-using the CLI or directly over SSH. They all have the complete cluster state and can control everything. It's like each
-machine is a full backup of your control plane.
+During a partition, `uc ls` can show the last known state of a disconnected host. A deployment that needs
+that host's live inventory or ingress confirmation stops until the host is reachable again.
 </details>
 
 ## 🧪 Interactive tutorials
@@ -301,8 +277,7 @@ can play with an already initialized Uncloud cluster.
 ## 🏗 Project status
 
 Uncloud is under active development and pre-1.0, so expect occasional breaking changes between releases. The core build,
-push, and deploy workflows are stable, and much of the runtime relies on battle-tested projects: Docker, Caddy,
-WireGuard, and Corrosion.
+push, and deploy workflows rely on Docker, Caddy and WireGuard.
 
 We'd love your input! Here's how you can contribute:
 
@@ -333,8 +308,7 @@ I'm grateful to the following projects that inspired Uncloud's design and implem
   — for showing the power of simplicity and pragmatism in container orchestration and that not every problem needs the
   complexity of Kubernetes.
 
-Special thanks to the [Corrosion](https://github.com/superfly/corrosion) project by Fly.io for providing the distributed
-SQLite database used to share Uncloud's cluster state.
+The original Uncloud state store was built on [Corrosion](https://github.com/superfly/corrosion) by Fly.io.
 
 ## 📫 Stay updated
 
