@@ -1225,3 +1225,60 @@ func TestVolumeScheduler_Schedule(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlyMissingVolumesLinkServices(t *testing.T) {
+	state := &ClusterState{Machines: []*Machine{
+		{Info: &pb.MachineInfo{Id: "a"}, Volumes: []volume.Volume{{Name: "data"}}},
+		{Info: &pb.MachineInfo{Id: "b"}, Volumes: []volume.Volume{{Name: "data"}}},
+	}}
+	service := func(name, host string, volumes ...string) api.ServiceSpec {
+		spec := api.ServiceSpec{Name: name, Container: api.ContainerSpec{Image: "busybox"}}
+		if host != "" {
+			spec.Placement.Machines = []string{host}
+		}
+		for _, v := range volumes {
+			spec.Volumes = append(spec.Volumes, api.VolumeSpec{Name: v, Type: api.VolumeTypeVolume})
+			spec.Container.VolumeMounts = append(spec.Container.VolumeMounts,
+				api.VolumeMount{VolumeName: v, ContainerPath: "/" + v})
+		}
+		return spec
+	}
+	scheduler, err := NewVolumeScheduler(state, []api.ServiceSpec{
+		service("left", "a", "data", "local"),
+		service("right", "b", "data", "first"),
+		service("middle", "", "first", "second"),
+		service("end", "", "second", "third"),
+	})
+	require.NoError(t, err)
+	plan, err := scheduler.Schedule()
+	require.NoError(t, err)
+	for id, want := range map[string][]string{"a": {"local"}, "b": {"first", "second", "third"}} {
+		var names []string
+		for _, v := range plan[id] {
+			names = append(names, v.Name)
+		}
+		assert.ElementsMatch(t, want, names)
+	}
+}
+
+func TestPlannedCopyOnlyCountsForPlacement(t *testing.T) {
+	m := &Machine{Info: &pb.MachineInfo{Id: "a"}}
+	spec := api.VolumeSpec{Name: "cache", Type: api.VolumeTypeVolume, VolumeOptions: &api.VolumeOptions{
+		Name: "physical", Driver: &mount.Driver{Name: "local", Options: map[string]string{"type": "tmpfs"}},
+	}}
+	state := &ClusterState{Machines: []*Machine{m}}
+	scheduler, err := NewVolumeScheduler(state, []api.ServiceSpec{{
+		Name: "web", Volumes: []api.VolumeSpec{spec},
+		Container: api.ContainerSpec{Image: "busybox", VolumeMounts: []api.VolumeMount{{VolumeName: "cache", ContainerPath: "/cache"}}},
+	}})
+	require.NoError(t, err)
+	_, err = scheduler.Schedule()
+	require.NoError(t, err)
+	require.Empty(t, m.Volumes)
+	require.True(t, m.hasVolumes([]api.VolumeSpec{spec}))
+	require.True(t, m.hasVolumes([]api.VolumeSpec{{Name: "physical", Type: api.VolumeTypeVolume}}))
+	other := spec.Clone()
+	other.VolumeOptions.Driver.Options["type"] = "nfs"
+	require.False(t, m.hasVolumes([]api.VolumeSpec{other}))
+	require.False(t, m.hasVolumes([]api.VolumeSpec{{Name: "cache", Type: api.VolumeTypeVolume}}))
+}

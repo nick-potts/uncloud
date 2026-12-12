@@ -15,6 +15,7 @@ import (
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client/deploy"
+	"github.com/psviderski/uncloud/pkg/client/operation"
 	"github.com/spf13/cobra"
 )
 
@@ -120,7 +121,7 @@ func update(ctx context.Context, uncli *cli.CLI, opts updateOptions) error {
 	// Check all containers before changing any of them to avoid a partially updated service when a limit can't be
 	// changed in place. Containers may have different specs after a failed deployment so each one is updated from
 	// its own spec.
-	updates := make(map[string]api.UpdateContainerOptions, len(svc.Containers))
+	var updates []operation.UpdateContainerOperation
 	for _, mc := range svc.Containers {
 		spec := applyServiceUpdate(mc.Container.ServiceSpec, opts, labelAdd)
 
@@ -132,7 +133,9 @@ func update(ctx context.Context, uncli *cli.CLI, opts updateOptions) error {
 
 		containerOpts := deploy.ContainerUpdateOptions(mc.Container, spec)
 		if containerOpts != (api.UpdateContainerOptions{}) {
-			updates[mc.Container.ID] = containerOpts
+			updates = append(updates, operation.UpdateContainerOperation{
+				MachineID: mc.MachineID, MachineName: mc.MachineName, Container: mc.Container, Options: containerOpts,
+			})
 		}
 	}
 
@@ -145,9 +148,9 @@ func update(ctx context.Context, uncli *cli.CLI, opts updateOptions) error {
 		// Keep updating the remaining containers if one fails, for example, because its machine is down.
 		// Running the command again only updates the containers that still differ.
 		var errs []error
-		for id, containerOpts := range updates {
-			if err := clusterClient.UpdateContainer(ctx, svc.ID, id, containerOpts); err != nil {
-				errs = append(errs, fmt.Errorf("update container '%s': %w", stringid.TruncateID(id), err))
+		for _, update := range updates {
+			if err := update.Execute(ctx, clusterClient); err != nil {
+				errs = append(errs, fmt.Errorf("container %s on %s: %w", update.Container.ShortID(), update.MachineName, err))
 			}
 		}
 		return errors.Join(errs...)

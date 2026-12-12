@@ -1,12 +1,18 @@
 package client
 
 import (
+	"context"
+	"fmt"
+
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client/deploy"
 )
 
-// NewDeployment creates a new deployment for the given service specification.
-// If strategy is nil, a default deploy.RollingStrategy will be used.
-func (cli *Client) NewDeployment(spec api.ServiceSpec, strategy deploy.Strategy) *deploy.Deployment {
-	return deploy.NewDeployment(cli, spec, strategy)
+// DeployService plans and executes a service change without a preview.
+func (cli *Client) DeployService(ctx context.Context, spec api.ServiceSpec) error {
+	plan, err := deploy.PlanService(ctx, cli, spec, deploy.Options{})
+	if err != nil {
+		return fmt.Errorf("create plan: %w", err)
+	}
+	return plan.Execute(ctx, cli)
 }

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/docker/docker/api/types/volume"
 	"github.com/psviderski/uncloud/api/pb"
@@ -12,30 +13,36 @@ import (
 // ClusterState represents the current and planned state of machines and their resources in the cluster.
 type ClusterState struct {
 	Machines []*Machine
+	Services map[string]api.Service
+	// Proxies include stopped copies. An unreachable proxy cannot confirm retirement.
+	Proxies []string
 }
 
 type Machine struct {
-	Info             *pb.MachineInfo
-	Volumes          []volume.Volume
-	ScheduledVolumes []api.VolumeSpec
+	Info    *pb.MachineInfo
+	Volumes []volume.Volume
+	// Only placement can count planned copies. They provide no evidence that data already exists.
+	planned []volume.Volume
 }
 
 type Client interface {
 	api.MachineClient
 	api.VolumeClient
+	InspectServices(context.Context, []string) (map[string]api.Service, error)
 }
 
 // InspectClusterState creates a new cluster state by inspecting the machines using the cluster client.
-func InspectClusterState(ctx context.Context, cli Client) (*ClusterState, error) {
-	// TODO: refactor to get all the details in one broadcast call to machine API,
-	//  e.g. InspectMachine with include options.
-	machineMembers, err := cli.ListMachines(ctx, &api.MachineFilter{Available: true})
+func InspectClusterState(ctx context.Context, cli Client, withVolumes bool, services ...string) (*ClusterState, error) {
+	machineMembers, err := cli.ListMachines(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("list machines: %w", err)
 	}
-	volumes, err := cli.ListVolumes(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("list volumes: %w", err)
+	var volumes []api.MachineVolume
+	if withVolumes {
+		volumes, err = cli.ListVolumes(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("list volumes: %w", err)
+		}
 	}
 
 	var machines []*Machine
@@ -53,9 +60,20 @@ func InspectClusterState(ctx context.Context, cli Client) (*ClusterState, error)
 		machines = append(machines, machine)
 	}
 
-	return &ClusterState{
-		Machines: machines,
-	}, nil
+	state := &ClusterState{Machines: machines}
+	if len(services) > 0 && services[0] != "" {
+		// Read all replicas, including ingress, in the same live Docker request per owner.
+		if !slices.Contains(services, api.CaddyServiceName) {
+			services = append(services, api.CaddyServiceName)
+		}
+		state.Services, err = cli.InspectServices(ctx, services)
+		if err != nil {
+			return nil, fmt.Errorf("inspect services: %w", err)
+		}
+		caddy := state.Services[api.CaddyServiceName]
+		state.Proxies = caddy.MachineIDs()
+	}
+	return state, nil
 }
 
 // Machine returns the machine with the given name or ID from the cluster state.

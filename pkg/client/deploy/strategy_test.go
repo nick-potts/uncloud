@@ -1,8 +1,6 @@
 package deploy
 
 import (
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/docker/docker/api/types/container"
@@ -307,7 +305,7 @@ func TestReconcileGlobalContainer(t *testing.T) {
 
 	tests := []struct {
 		name          string
-		containers    []api.MachineServiceContainer
+		containers    []api.ServiceContainer
 		spec          api.ServiceSpec
 		forceRecreate bool
 		expectedOps   []operation.Operation
@@ -328,8 +326,8 @@ func TestReconcileGlobalContainer(t *testing.T) {
 		},
 		{
 			name: "single running container with port conflict uses replace",
-			containers: []api.MachineServiceContainer{
-				{MachineID: "machine-1", Container: container1},
+			containers: []api.ServiceContainer{
+				container1,
 			},
 			spec: api.ServiceSpec{
 				Container: api.ContainerSpec{Image: "nginx:latest"},
@@ -338,20 +336,20 @@ func TestReconcileGlobalContainer(t *testing.T) {
 				},
 			},
 			expectedOps: []operation.Operation{
-				&operation.ReplaceContainerOperation{
-					ServiceID:    "service-1",
-					MachineID:    "machine-1",
-					MachineName:  "machine-1",
-					OldContainer: container1,
-					Order:        api.UpdateOrderStopFirst,
+				&operation.RunContainerOperation{
+					ServiceID:   "service-1",
+					MachineID:   "machine-1",
+					MachineName: "machine-1",
+					Replaces:    &container1,
+					Order:       api.UpdateOrderStopFirst,
 				},
 			},
 		},
 		{
 			name: "multiple running containers with different conflicting ports stops extras before replace",
-			containers: []api.MachineServiceContainer{
-				{MachineID: "machine-1", Container: container1},
-				{MachineID: "machine-1", Container: container2WithPort9090},
+			containers: []api.ServiceContainer{
+				container1,
+				container2WithPort9090,
 			},
 			spec: api.ServiceSpec{
 				Container: api.ContainerSpec{Image: "nginx:latest"},
@@ -362,18 +360,17 @@ func TestReconcileGlobalContainer(t *testing.T) {
 			},
 			expectedOps: []operation.Operation{
 				&operation.StopContainerOperation{
-					ServiceID:   "service-1",
 					ServiceName: container2WithPort9090.ServiceSpec.Name,
 					ContainerID: "container-2",
 					MachineID:   "machine-1",
 					MachineName: "machine-1",
 				},
-				&operation.ReplaceContainerOperation{
-					ServiceID:    "service-1",
-					MachineID:    "machine-1",
-					MachineName:  "machine-1",
-					OldContainer: container1,
-					Order:        api.UpdateOrderStopFirst,
+				&operation.RunContainerOperation{
+					ServiceID:   "service-1",
+					MachineID:   "machine-1",
+					MachineName: "machine-1",
+					Replaces:    &container1,
+					Order:       api.UpdateOrderStopFirst,
 				},
 				&operation.RemoveContainerOperation{
 					MachineID:   "machine-1",
@@ -384,9 +381,9 @@ func TestReconcileGlobalContainer(t *testing.T) {
 		},
 		{
 			name: "multiple running containers but only one has port conflict",
-			containers: []api.MachineServiceContainer{
-				{MachineID: "machine-1", Container: container1},
-				{MachineID: "machine-1", Container: container2WithPort3000},
+			containers: []api.ServiceContainer{
+				container1,
+				container2WithPort3000,
 			},
 			spec: api.ServiceSpec{
 				Container: api.ContainerSpec{Image: "nginx:latest"},
@@ -396,12 +393,12 @@ func TestReconcileGlobalContainer(t *testing.T) {
 			},
 			// Container-2 has no conflicting ports, so no StopContainerOperation for it.
 			expectedOps: []operation.Operation{
-				&operation.ReplaceContainerOperation{
-					ServiceID:    "service-1",
-					MachineID:    "machine-1",
-					MachineName:  "machine-1",
-					OldContainer: container1,
-					Order:        api.UpdateOrderStopFirst,
+				&operation.RunContainerOperation{
+					ServiceID:   "service-1",
+					MachineID:   "machine-1",
+					MachineName: "machine-1",
+					Replaces:    &container1,
+					Order:       api.UpdateOrderStopFirst,
 				},
 				&operation.RemoveContainerOperation{
 					MachineID:   "machine-1",
@@ -414,21 +411,15 @@ func TestReconcileGlobalContainer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ops, err := reconcileGlobalContainer(
-				tt.containers,
-				tt.spec,
-				"service-1",
-				&pb.MachineInfo{Id: "machine-1", Name: "machine-1"},
-				tt.forceRecreate,
-				false,
-			)
-			assert.NoError(t, err)
-			assertOperationsEqual(t, tt.expectedOps, ops)
+			plan := ServicePlan{ServiceID: "service-1", Spec: tt.spec}
+			opts := Options{ForceRecreate: tt.forceRecreate}
+			opts.planGlobal(&plan, &pb.MachineInfo{Id: "machine-1", Name: "machine-1"}, tt.containers)
+			assertOperationsEqual(t, tt.expectedOps, plan.Operations)
 		})
 	}
 }
 
-func TestRollingStrategy_Plan_UpdateInPlace(t *testing.T) {
+func TestPlanUpdateInPlace(t *testing.T) {
 	t.Parallel()
 
 	state := &scheduler.ClusterState{
@@ -505,39 +496,32 @@ func TestRollingStrategy_Plan_UpdateInPlace(t *testing.T) {
 					},
 				}
 
-				plan, err := (&RollingStrategy{}).Plan(state, svc, newSpec)
+				plan, err := (Options{}).plan(state, svc, newSpec)
 				require.NoError(t, err)
 
 				if tt.options == nil {
 					require.NotEmpty(t, plan.Operations)
 					for _, op := range plan.Operations {
 						_, isUpdate := op.(*operation.UpdateContainerOperation)
-						assert.False(t, isUpdate, "Expected containers to be recreated, got %s", op)
+						assert.False(t, isUpdate, "Expected containers to be recreated, got %s", op.Format())
 					}
 					return
 				}
-				// The replicated strategy shuffles machines so sort the operations to compare them deterministically.
-				ops := slices.Clone(plan.Operations)
-				slices.SortFunc(ops, func(a, b operation.Operation) int {
-					return strings.Compare(a.String(), b.String())
-				})
-				// The containers are updated in place and the pre-deploy hook is not run.
-				assertOperationsEqual(t, []operation.Operation{
+				// Replicated placement shuffles the machines.
+				assert.ElementsMatch(t, []operation.Operation{
 					&operation.UpdateContainerOperation{
-						ServiceID:   "svc-1",
 						MachineID:   "m-1",
 						MachineName: "machine-1",
 						Container:   ctr1,
 						Options:     *tt.options,
 					},
 					&operation.UpdateContainerOperation{
-						ServiceID:   "svc-1",
 						MachineID:   "m-2",
 						MachineName: "machine-2",
 						Container:   ctr2,
 						Options:     *tt.options,
 					},
-				}, ops)
+				}, plan.Operations)
 			})
 		}
 	}
@@ -548,13 +532,11 @@ func TestPreDeployOperations(t *testing.T) {
 		Command: []string{"db", "migrate"},
 	}
 
-	strategy := &RollingStrategy{
-		state: &scheduler.ClusterState{
-			Machines: []*scheduler.Machine{
-				{Info: &pb.MachineInfo{Id: "m-1", Name: "machine-1"}},
-				{Info: &pb.MachineInfo{Id: "m-2", Name: "machine-2"}},
-				{Info: &pb.MachineInfo{Id: "m-3", Name: "machine-3"}},
-			},
+	state := &scheduler.ClusterState{
+		Machines: []*scheduler.Machine{
+			{Info: &pb.MachineInfo{Id: "m-1", Name: "machine-1"}},
+			{Info: &pb.MachineInfo{Id: "m-2", Name: "machine-2"}},
+			{Info: &pb.MachineInfo{Id: "m-3", Name: "machine-3"}},
 		},
 	}
 
@@ -573,10 +555,8 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-					},
+				Operations: []operation.Operation{
+					&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
 				},
 			},
 			expected: nil,
@@ -587,10 +567,8 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-					},
+				Operations: []operation.Operation{
+					&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
 				},
 			},
 			expected: []operation.Operation{
@@ -602,15 +580,13 @@ func TestPreDeployOperations(t *testing.T) {
 			},
 		},
 		{
-			name: "plan has ReplaceContainerOperation",
+			name: "plan has a replacement",
 			plan: ServicePlan{
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.ReplaceContainerOperation{MachineID: "m-2", MachineName: "machine-2"},
-					},
+				Operations: []operation.Operation{
+					&operation.RunContainerOperation{Replaces: &api.ServiceContainer{}, MachineID: "m-2", MachineName: "machine-2"},
 				},
 			},
 			expected: []operation.Operation{
@@ -627,10 +603,8 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.UpdateContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-					},
+				Operations: []operation.Operation{
+					&operation.UpdateContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
 				},
 			},
 			expected: nil,
@@ -641,10 +615,8 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.RemoveContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-					},
+				Operations: []operation.Operation{
+					&operation.RemoveContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
 				},
 			},
 			expected: nil,
@@ -655,10 +627,8 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.StopContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-					},
+				Operations: []operation.Operation{
+					&operation.StopContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
 				},
 			},
 			expected: nil,
@@ -678,10 +648,8 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-					},
+				Operations: []operation.Operation{
+					&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
 				},
 			},
 			svc: &api.Service{
@@ -690,11 +658,11 @@ func TestPreDeployOperations(t *testing.T) {
 				},
 			},
 			expected: []operation.Operation{
+				&operation.RemoveContainerOperation{MachineID: "m-1", MachineName: "machine-1", Container: newServiceContainer("old-hook-1", container.State{Status: "exited"})},
 				&operation.RunPreDeployOperation{
-					ServiceID:       "svc-1",
-					MachineID:       "m-1",
-					MachineName:     "machine-1",
-					OldContainerIDs: []string{"old-hook-1"},
+					ServiceID:   "svc-1",
+					MachineID:   "m-1",
+					MachineName: "machine-1",
 				},
 			},
 		},
@@ -704,10 +672,8 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-					},
+				Operations: []operation.Operation{
+					&operation.RunContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
 				},
 			},
 			svc: &api.Service{
@@ -716,16 +682,15 @@ func TestPreDeployOperations(t *testing.T) {
 				},
 			},
 			expected: []operation.Operation{
-				&operation.StopPreDeployOperation{
+				&operation.RemoveContainerOperation{
 					MachineID:   "m-2",
 					MachineName: "machine-2",
 					Container:   runningHook1,
 				},
 				&operation.RunPreDeployOperation{
-					ServiceID:       "svc-1",
-					MachineID:       "m-1",
-					MachineName:     "machine-1",
-					OldContainerIDs: []string{"running-hook-1"},
+					ServiceID:   "svc-1",
+					MachineID:   "m-1",
+					MachineName: "machine-1",
 				},
 			},
 		},
@@ -735,14 +700,12 @@ func TestPreDeployOperations(t *testing.T) {
 				ServiceID:   "svc-1",
 				ServiceName: "app",
 				Spec:        api.ServiceSpec{PreDeploy: hook},
-				SequenceOperation: operation.SequenceOperation{
-					Operations: []operation.Operation{
-						&operation.StopContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-						&operation.RemoveContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
-						&operation.ReplaceContainerOperation{MachineID: "m-2", MachineName: "machine-2"},
-						&operation.RunContainerOperation{MachineID: "m-3", MachineName: "machine-3"},
-						&operation.RemoveContainerOperation{MachineID: "m-3", MachineName: "machine-3"},
-					},
+				Operations: []operation.Operation{
+					&operation.StopContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
+					&operation.RemoveContainerOperation{MachineID: "m-1", MachineName: "machine-1"},
+					&operation.RunContainerOperation{Replaces: &api.ServiceContainer{}, MachineID: "m-2", MachineName: "machine-2"},
+					&operation.RunContainerOperation{MachineID: "m-3", MachineName: "machine-3"},
+					&operation.RemoveContainerOperation{MachineID: "m-3", MachineName: "machine-3"},
 				},
 			},
 			svc: &api.Service{
@@ -754,21 +717,19 @@ func TestPreDeployOperations(t *testing.T) {
 				},
 			},
 			expected: []operation.Operation{
-				&operation.StopPreDeployOperation{
-					MachineID:   "m-1",
-					MachineName: "machine-1",
-					Container:   runningHook1,
+				&operation.RemoveContainerOperation{MachineID: "m-1", MachineName: "machine-1", Container: newServiceContainer("stopped-hook", container.State{Status: "exited"})},
+				&operation.RemoveContainerOperation{
+					MachineID: "m-1", MachineName: "machine-1", Container: runningHook1,
 				},
-				&operation.StopPreDeployOperation{
+				&operation.RemoveContainerOperation{
 					MachineID:   "m-3",
 					MachineName: "machine-3",
 					Container:   runningHook2,
 				},
 				&operation.RunPreDeployOperation{
-					ServiceID:       "svc-1",
-					MachineID:       "m-2",
-					MachineName:     "machine-2",
-					OldContainerIDs: []string{"stopped-hook", "running-hook-1", "running-hook-2"},
+					ServiceID:   "svc-1",
+					MachineID:   "m-2",
+					MachineName: "machine-2",
 				},
 			},
 		},
@@ -776,7 +737,7 @@ func TestPreDeployOperations(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := strategy.preDeployOperations(tt.svc, tt.plan)
+			result := tt.plan.preDeployOperations(state, tt.svc)
 			if tt.expected == nil {
 				assert.Nil(t, result)
 				return
@@ -805,11 +766,72 @@ func assertOperationsEqual(t *testing.T, expected, actual []operation.Operation)
 	t.Helper()
 	opts := cmp.Options{
 		cmpopts.IgnoreFields(operation.RunContainerOperation{}, "Spec"),
-		cmpopts.IgnoreFields(operation.ReplaceContainerOperation{}, "Spec"),
 		cmpopts.IgnoreFields(operation.RunPreDeployOperation{}, "Spec"),
 		cmpopts.IgnoreUnexported(api.Container{}),
 	}
 	if diff := cmp.Diff(expected, actual, opts); diff != "" {
 		t.Errorf("operations mismatch (-expected +actual):\n%s", diff)
 	}
+}
+
+func TestResumeCreatedReplica(t *testing.T) {
+	state := &scheduler.ClusterState{Machines: []*scheduler.Machine{{Info: &pb.MachineInfo{Id: "host", Name: "host"}}}}
+	spec := api.ServiceSpec{Name: "app", Mode: api.ServiceModeReplicated, Replicas: 1, Container: api.ContainerSpec{Image: "app:v2"}}
+	for _, tc := range []struct {
+		status, image, order string
+		force, resume        bool
+	}{
+		{"created", "app:v2", "", false, true},
+		{"created", "app:v2", api.UpdateOrderStopFirst, false, false},
+		{"created", "app:v1", "", false, false},
+		{"created", "app:v2", "", true, false},
+		{"exited", "app:v2", "", false, false},
+	} {
+		spec.UpdateConfig.Order = tc.order
+		c := newServiceContainer("candidate", container.State{Status: tc.status})
+		c.ServiceSpec = spec.Clone()
+		c.ServiceSpec.Container.Image = tc.image
+		svc := &api.Service{ID: "svc", Name: spec.Name, Mode: spec.Mode, Containers: []api.MachineServiceContainer{{MachineID: "host", Container: c}}}
+		plan, err := (Options{ForceRecreate: tc.force}).plan(state, svc, spec)
+		require.NoError(t, err)
+		require.Len(t, plan.Operations, 1)
+		require.IsType(t, &operation.RunContainerOperation{}, plan.Operations[0])
+		run := plan.Operations[0].(*operation.RunContainerOperation)
+		if tc.resume {
+			require.Equal(t, "candidate", run.CreatedID)
+			require.Nil(t, run.Replaces)
+		} else {
+			require.Empty(t, run.CreatedID)
+			require.Equal(t, &c, run.Replaces)
+		}
+	}
+}
+
+func TestPlanUsesIngressOwnersInExecutionOrder(t *testing.T) {
+	state := &scheduler.ClusterState{
+		Machines: []*scheduler.Machine{
+			{Info: &pb.MachineInfo{Id: "a", Name: "east"}},
+			{Info: &pb.MachineInfo{Id: "b", Name: "west"}},
+		},
+	}
+	spec := api.ServiceSpec{
+		Name: api.CaddyServiceName, Mode: api.ServiceModeGlobal,
+		Placement: api.Placement{Machines: []string{"east"}},
+		Container: api.ContainerSpec{Image: "caddy:2"},
+	}
+	_, err := (Options{}).plan(state, nil, spec)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a"}, state.Proxies)
+	current := &api.Service{Containers: []api.MachineServiceContainer{{MachineID: "a", MachineName: "east"}}}
+	current.Containers[0].Container.ContainerJSONBase = &container.ContainerJSONBase{ID: "old"}
+	current.Containers[0].Container.Config = &container.Config{}
+	current.Containers[0].Container.State = &container.State{}
+	current.Containers[0].Container.ServiceSpec = spec
+
+	before := state.Proxies
+	spec.Placement.Machines = []string{"west"}
+	_, err = (Options{}).plan(state, current, spec)
+	require.NoError(t, err)
+	require.Equal(t, []string{"b"}, state.Proxies)
+	require.Equal(t, []string{"a"}, before)
 }

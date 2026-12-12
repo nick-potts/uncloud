@@ -1,7 +1,10 @@
 package deploy
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/distribution/reference"
@@ -9,115 +12,70 @@ import (
 	"github.com/psviderski/uncloud/pkg/api"
 )
 
-// ServiceSpecResolver transforms user-provided service specs into deployment-ready form.
-type ServiceSpecResolver struct {
-	ClusterDomain string
-}
-
-// Resolve transforms a service spec into its fully resolved form ready for deployment.
-func (r *ServiceSpecResolver) Resolve(spec api.ServiceSpec) (api.ServiceSpec, error) {
-	if err := spec.Validate(); err != nil {
-		return spec, fmt.Errorf("invalid service spec: %w", err)
-	}
-
-	spec = spec.Clone()
-
-	steps := []func(*api.ServiceSpec) error{
-		r.applyDefaults,
-		r.resolveServiceName,
-		r.expandIngressPorts,
-	}
-
-	for _, step := range steps {
-		if err := step(&spec); err != nil {
-			return spec, err
-		}
-	}
-
-	return spec, nil
-}
-
-func (r *ServiceSpecResolver) applyDefaults(spec *api.ServiceSpec) error {
+// resolve uses local defaults, including the operator’s domain for ingress ports.
+func resolve(ctx context.Context, cli api.DNSClient, input api.ServiceSpec) (api.ServiceSpec, error) {
+	spec := input.Clone()
 	if spec.Mode == "" {
 		spec.Mode = api.ServiceModeReplicated
 	}
-	// Ensure the replicated service has at least one replica.
 	if spec.Mode == api.ServiceModeReplicated && spec.Replicas == 0 {
 		spec.Replicas = 1
 	}
-
 	if spec.Container.PullPolicy == "" {
 		spec.Container.PullPolicy = api.PullPolicyMissing
 	}
-
-	return nil
-}
-
-// resolveServiceName generates a service name from the image when not provided.
-func (r *ServiceSpecResolver) resolveServiceName(spec *api.ServiceSpec) error {
-	if spec.Name != "" {
-		return nil
+	if spec.Name == "" {
+		name, err := generateServiceName(spec.Container.Image)
+		if err != nil {
+			return spec, err
+		}
+		spec.Name = name
 	}
 
-	var err error
-	spec.Name, err = GenerateServiceName(spec.Container.Image)
-	return err
-}
-
-// expandIngressPorts processes HTTP(S) ingress ports in a service spec by:
-// 1. Setting a default hostname (service-name.cluster-domain) for ports without a hostname.
-// 2. Duplicating a port with a cluster domain hostname for ports with external domains.
-// This ensures every ingress port is accessible via the cluster domain, while preserving any custom domains specified
-// by the user.
-func (r *ServiceSpecResolver) expandIngressPorts(spec *api.ServiceSpec) error {
+	// External hostnames remain accessible alongside the default service hostname.
+	var domain *api.ClusterDomain
 	for i, port := range spec.Ports {
 		if port.Protocol != api.ProtocolHTTP && port.Protocol != api.ProtocolHTTPS {
 			continue
 		}
-
-		if port.Hostname == "" {
-			if r.ClusterDomain == "" {
-				return fmt.Errorf("cluster domain must be reserved to generate hostname for ingress port: %d/%s",
+		if domain == nil {
+			current, err := cli.GetDomain(ctx)
+			if err != nil && !errors.Is(err, api.ErrNotFound) {
+				return spec, fmt.Errorf("get cluster domain: %w", err)
+			}
+			domain = &current
+		}
+		if domain.Name == "" {
+			if port.Hostname == "" {
+				return spec, fmt.Errorf("cluster domain must be reserved to generate hostname for ingress port: %d/%s",
 					port.ContainerPort, port.Protocol)
 			}
-			// Assign the default hostname (service-name.cluster-domain).
-			spec.Ports[i].Hostname = fmt.Sprintf("%s.%s", spec.Name, r.ClusterDomain)
-		} else {
-			if r.ClusterDomain == "" {
-				// When no cluster domain is reserved, use only the provided hostname.
-				continue
-			}
-
-			if strings.HasSuffix(port.Hostname, "."+r.ClusterDomain) {
-				// If the hostname is already a cluster subdomain, use as is.
-				continue
-			}
-			// For external domains, duplicate the port with a service-name.cluster-domain hostname so the service
-			// can be accessed via both hostnames.
-			newPort := port
-			newPort.Hostname = fmt.Sprintf("%s.%s", spec.Name, r.ClusterDomain)
-			spec.Ports = append(spec.Ports, newPort)
+			continue
+		}
+		host := spec.Name + "." + domain.Name
+		if port.Hostname == "" {
+			spec.Ports[i].Hostname = host
+		} else if !strings.HasSuffix(port.Hostname, "."+domain.Name) {
+			port.Hostname = host
+			spec.Ports = append(spec.Ports, port)
 		}
 	}
-
-	return nil
+	return spec, nil
 }
 
-func GenerateServiceName(image string) (string, error) {
+func generateServiceName(image string) (string, error) {
 	img, err := reference.ParseDockerRef(image)
 	if err != nil {
 		return "", fmt.Errorf("invalid image '%s': %w", image, err)
 	}
-	// Get the image name without the repository and tag/digest parts.
-	imageName := reference.FamiliarName(img)
-	// Get the last part of the image name (path), e.g. "nginx" from "bitnami/nginx".
-	if i := strings.LastIndex(imageName, "/"); i != -1 {
-		imageName = imageName[i+1:]
-	}
-	// Append a random suffix to the image name to generate an optimistically unique service name.
-	suffix, err := secret.RandomAlphaNumeric(4)
+	// Image names permit separators that DNS labels do not.
+	imageName := path.Base(reference.FamiliarName(img))
+	imageName = strings.NewReplacer(".", "-", "_", "-").Replace(imageName)
+	suffix, err := secret.RandomAlphaNumeric(12)
 	if err != nil {
 		return "", fmt.Errorf("generate random suffix: %w", err)
 	}
+	// The generated name needs no lookup on a disconnected machine.
+	imageName = imageName[:min(len(imageName), 63-len(suffix)-1)]
 	return fmt.Sprintf("%s-%s", imageName, suffix), nil
 }

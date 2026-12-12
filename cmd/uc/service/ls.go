@@ -17,7 +17,7 @@ func NewListCommand(groupID string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
-		Short:   "List services.",
+		Short:   "List services from this machine’s last-known inventory.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
 			return list(cmd.Context(), uncli)
@@ -41,7 +41,7 @@ func list(ctx context.Context, uncli *cli.CLI) error {
 
 	// Sort services by name.
 	haveDuplicateNames := false
-	slices.SortFunc(services, func(a, b api.Service) int {
+	slices.SortFunc(services, func(a, b api.ServiceStatus) int {
 		if a.Name == b.Name {
 			haveDuplicateNames = true
 			return strings.Compare(a.ID, b.ID)
@@ -70,7 +70,7 @@ func list(ctx context.Context, uncli *cli.CLI) error {
 		// If no endpoints from ports, check if the service uses custom Caddy config.
 		if endpoints == "" {
 			for _, ctr := range s.Containers {
-				if ctr.Container.ServiceSpec.CaddyConfig() != "" {
+				if ctr.CustomIngress {
 					endpoints = "(custom Caddy config)"
 				}
 			}

@@ -2,34 +2,22 @@ package scheduler
 
 import (
 	"errors"
+	"slices"
 
-	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/pkg/api"
 )
 
-type ServiceScheduler struct {
-	state       *ClusterState
-	spec        api.ServiceSpec
-	constraints []Constraint
-}
-
-// NewServiceScheduler creates a new ServiceScheduler with the given cluster state and service specification.
-func NewServiceScheduler(state *ClusterState, spec api.ServiceSpec) *ServiceScheduler {
-	constraints := constraintsFromSpec(spec)
-
-	return &ServiceScheduler{
-		state:       state,
-		spec:        spec,
-		constraints: constraints,
-	}
-}
-
-// EligibleMachines returns a list of machines that satisfy all constraints for the next scheduled container.
-func (s *ServiceScheduler) EligibleMachines() ([]*Machine, error) {
+// EligibleMachines returns hosts that match placement and have all required
+// Docker volumes, including volumes scheduled by this deployment.
+func (s *ClusterState) EligibleMachines(placement api.Placement, volumes []api.VolumeSpec) ([]*Machine, error) {
 	var available []*Machine
-	for _, machine := range s.state.Machines {
-		if s.evaluateConstraints(machine) {
-			available = append(available, machine)
+	for _, m := range s.Machines {
+		allowed := placement.Machines
+		if len(allowed) != 0 && !slices.Contains(allowed, m.Info.Id) && !slices.Contains(allowed, m.Info.Name) {
+			continue
+		}
+		if m.hasVolumes(volumes) {
+			available = append(available, m)
 		}
 	}
 	if len(available) == 0 {
@@ -38,17 +26,12 @@ func (s *ServiceScheduler) EligibleMachines() ([]*Machine, error) {
 	return available, nil
 }
 
-func (s *ServiceScheduler) evaluateConstraints(machine *Machine) bool {
-	for _, c := range s.constraints {
-		if !c.Evaluate(machine) {
+func (machine *Machine) hasVolumes(volumes []api.VolumeSpec) bool {
+	for _, v := range volumes {
+		if !slices.ContainsFunc(machine.Volumes, v.MatchesDockerVolume) &&
+			!slices.ContainsFunc(machine.planned, v.MatchesDockerVolume) {
 			return false
 		}
 	}
 	return true
-}
-
-func (s *ServiceScheduler) ScheduleContainer() ([]*pb.MachineInfo, error) {
-	// TODO: organise machines in a heap and supply a sort function from the strategy. Each scheduled container
-	//  should update the machine and reorder it in the heap.
-	return nil, errors.New("not implemented")
 }

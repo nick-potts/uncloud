@@ -153,7 +153,7 @@ func TestPrepareServiceSpec(t *testing.T) {
 		}, spec)
 	})
 
-	t.Run("generates a name when not specified", func(t *testing.T) {
+	t.Run("leaves automatic naming to the placement plan", func(t *testing.T) {
 		t.Parallel()
 
 		opts := validRunOptions()
@@ -162,7 +162,7 @@ func TestPrepareServiceSpec(t *testing.T) {
 
 		spec, err := prepareServiceSpec(opts)
 		require.NoError(t, err)
-		assert.Regexp(t, `^nginx-[a-z0-9]{4}$`, spec.Name)
+		assert.Empty(t, spec.Name)
 	})
 
 	t.Run("keeps the specified name", func(t *testing.T) {

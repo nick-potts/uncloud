@@ -14,6 +14,7 @@ import (
 	"github.com/psviderski/uncloud/internal/cli/completion"
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/psviderski/uncloud/pkg/api"
+	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/spf13/cobra"
 )
 
@@ -101,8 +102,7 @@ func scale(ctx context.Context, uncli *cli.CLI, opts scaleOptions) error {
 	//  This can happen if a service deployment failed midway and some containers were not updated.
 	spec := svc.Containers[0].Container.ServiceSpec
 	spec.Replicas = opts.replicas
-	deployment := clusterClient.NewDeployment(spec, nil)
-	plan, err := deployment.Plan(ctx)
+	plan, err := deploy.PlanService(ctx, clusterClient, spec, deploy.Options{})
 	if err != nil {
 		return fmt.Errorf("plan deployment: %w", err)
 	}
@@ -164,7 +164,7 @@ func scale(ctx context.Context, uncli *cli.CLI, opts scaleOptions) error {
 	title := fmt.Sprintf("Scaling service %s (%d → %d replicas)",
 		tui.NameStyle.Render(svc.Name), currentReplicas, opts.replicas)
 	err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
-		if _, err = deployment.Run(ctx); err != nil {
+		if err := plan.Execute(ctx, clusterClient); err != nil {
 			return fmt.Errorf("deploy service: %w", err)
 		}
 		return nil
