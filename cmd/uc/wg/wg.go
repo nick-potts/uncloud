@@ -60,8 +60,7 @@ func runShow(ctx context.Context, uncli *cli.CLI, opts showOptions) error {
 	defer client.Close()
 
 	if opts.machine != "" {
-		// Proxy requests to the specified machine.
-		ctx = client.ProxySingleMachineContext(ctx, opts.machine)
+		ctx = client.MachineContext(ctx, opts.machine)
 	}
 
 	resp, err := client.MachineClient.InspectWireGuardNetwork(ctx, nil)
@@ -84,10 +83,8 @@ func runShow(ctx context.Context, uncli *cli.CLI, opts showOptions) error {
 	}
 
 	// Fetch the machine's info and RTTs for display.
-	var selfMachine *pb.MachineDetails
-	inspectResp, err := client.MachineClient.InspectMachine(ctx, nil)
+	selfMachine, err := client.ObservationsClient.InspectMachine(ctx, nil)
 	if err == nil {
-		selfMachine = inspectResp.Machines[0]
 		fmt.Printf("Machine name:         %s\n", selfMachine.Machine.Name)
 	}
 
@@ -102,7 +99,7 @@ func runShow(ctx context.Context, uncli *cli.CLI, opts showOptions) error {
 	}
 
 	t := tui.NewTable()
-	t.Headers("PEER", "PUBLIC KEY", "ENDPOINT", "HANDSHAKE", "RTT", "RECEIVED", "SENT", "ALLOWED IPS")
+	t.Headers("PEER", "PUBLIC KEY", "ENDPOINT", "HANDSHAKE", "IROH RTT", "RECEIVED", "SENT", "ALLOWED IPS")
 
 	for _, peer := range resp.Peers {
 		publicKeyStr := wgtypes.Key(peer.PublicKey).String()
@@ -112,7 +109,7 @@ func runShow(ctx context.Context, uncli *cli.CLI, opts showOptions) error {
 			machineName = m.Name
 			if selfMachine != nil {
 				if stats, ok := selfMachine.Rtts[m.Id]; ok {
-					rtt = tui.FormatRTT(stats.Median.AsDuration())
+					rtt = tui.FormatRTT(stats.AsDuration())
 				}
 			}
 		}

@@ -9,15 +9,9 @@ import (
 	"google.golang.org/grpc"
 )
 
-// NewConn creates a gRPC client connection to the Uncloud API at target. It adds the options every Uncloud API
-// client needs, such as sending the client version that the daemon checks, to the given opts. Interceptors from
-// opts run before the Uncloud ones.
+// NewConn adds the Uncloud protocol to every Uncloud API call.
 func NewConn(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
-	// Chained interceptors run last and can't be replaced by grpc.WithUnaryInterceptor or
-	// grpc.WithStreamInterceptor in opts.
-	opts = slices.Concat(opts, []grpc.DialOption{
-		grpc.WithChainUnaryInterceptor(grpcversion.ClientUnaryInterceptor),
-		grpc.WithChainStreamInterceptor(grpcversion.ClientStreamInterceptor),
-	})
-	return grpc.NewClient(target, opts...)
+	return grpc.NewClient(target, slices.Concat(opts, []grpc.DialOption{
+		grpc.WithPerRPCCredentials(grpcversion.ClientProtocol{}),
+	})...)
 }
