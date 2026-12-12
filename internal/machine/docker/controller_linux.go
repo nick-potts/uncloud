@@ -28,13 +28,13 @@ const driverMTUOption = "com.docker.network.driver.mtu"
 // a different subnet it is removed and recreated. If it has a different MTU, it is recreated only when no
 // containers are attached (otherwise the change is deferred with a warning to avoid disrupting running services).
 // It also configures iptables to allow container access from the WireGuard network.
-func (c *Controller) EnsureUncloudNetwork(
+func (s *Service) EnsureUncloudNetwork(
 	ctx context.Context, subnet netip.Prefix, mtu int, dnsServer netip.Addr,
 ) error {
 	// Ensure the Docker network 'uncloud' is created with the correct subnet and MTU.
 	needsCreation := false
 	mtuStr := strconv.Itoa(mtu)
-	nw, err := c.client.NetworkInspect(ctx, NetworkName, dnetwork.InspectOptions{})
+	nw, err := s.Client.NetworkInspect(ctx, NetworkName, dnetwork.InspectOptions{})
 	if err != nil {
 		if !errdefs.IsNotFound(err) {
 			return fmt.Errorf("inspect Docker network '%s': %w", NetworkName, err)
@@ -46,7 +46,7 @@ func (c *Controller) EnsureUncloudNetwork(
 		slog.Info(
 			"Removing Docker network with old subnet.", "name", NetworkName, "subnet", nw.IPAM.Config[0].Subnet,
 		)
-		if err = c.client.NetworkRemove(ctx, NetworkName); err != nil {
+		if err = s.Client.NetworkRemove(ctx, NetworkName); err != nil {
 			// It can still fail if the network is in use by a container. Leave it to the user to resolve the issue.
 			return fmt.Errorf("remove Docker network '%s': %w", NetworkName, err)
 		}
@@ -56,7 +56,7 @@ func (c *Controller) EnsureUncloudNetwork(
 		// containers are attached. Don't disrupt running services. Defer the change with a warning otherwise.
 		if len(nw.Containers) == 0 {
 			slog.Info("Recreating Docker network to apply new MTU.", "name", NetworkName, "mtu", mtu)
-			if err = c.client.NetworkRemove(ctx, NetworkName); err != nil {
+			if err = s.Client.NetworkRemove(ctx, NetworkName); err != nil {
 				return fmt.Errorf("remove Docker network '%s': %w", NetworkName, err)
 			}
 			needsCreation = true
@@ -72,7 +72,7 @@ func (c *Controller) EnsureUncloudNetwork(
 	}
 
 	if needsCreation {
-		if _, err = c.client.NetworkCreate(
+		if _, err = s.Client.NetworkCreate(
 			ctx, NetworkName, dnetwork.CreateOptions{
 				Driver: "bridge",
 				Scope:  "local",
@@ -100,7 +100,7 @@ func (c *Controller) EnsureUncloudNetwork(
 		}
 		slog.Info("Docker network created.", "name", NetworkName, "subnet", subnet.String(), "mtu", mtu)
 
-		if nw, err = c.client.NetworkInspect(ctx, NetworkName, dnetwork.InspectOptions{}); err != nil {
+		if nw, err = s.Client.NetworkInspect(ctx, NetworkName, dnetwork.InspectOptions{}); err != nil {
 			return fmt.Errorf("inspect Docker network '%s': %w", NetworkName, err)
 		}
 	}
@@ -198,12 +198,12 @@ func cleanupIptables(bridgeName string, subnet netip.Prefix) error {
 }
 
 // Cleanup removes all uncloud-managed containers and the uncloud Docker network.
-func (c *Controller) Cleanup() error {
+func (s *Service) Cleanup() error {
 	ctx := context.Background()
 	var errs []error
 
 	// Remove uncloud-managed Docker containers.
-	containers, err := c.client.ContainerList(ctx, dockercontainer.ListOptions{
+	containers, err := s.Client.ContainerList(ctx, dockercontainer.ListOptions{
 		All: true, // Include stopped containers.
 		Filters: filters.NewArgs(
 			filters.Arg("label", api.LabelManaged),
@@ -216,12 +216,12 @@ func (c *Controller) Cleanup() error {
 		removed := 0
 
 		for _, ctr := range containers {
-			err = c.client.ContainerStop(ctx, ctr.ID, dockercontainer.StopOptions{})
+			err = s.Client.ContainerStop(ctx, ctr.ID, dockercontainer.StopOptions{})
 			if err != nil && !errdefs.IsNotFound(err) {
 				errs = append(errs, fmt.Errorf("stop container '%s': %w", ctr.ID, err))
 			}
 
-			err = c.client.ContainerRemove(ctx, ctr.ID, dockercontainer.RemoveOptions{
+			err = s.Client.ContainerRemove(ctx, ctr.ID, dockercontainer.RemoveOptions{
 				// Remove anonymous volumes created by the container.
 				RemoveVolumes: true,
 			})
@@ -235,7 +235,7 @@ func (c *Controller) Cleanup() error {
 	}
 
 	// Remove the uncloud Docker network and related iptables rules.
-	nw, err := c.client.NetworkInspect(ctx, NetworkName, dnetwork.InspectOptions{})
+	nw, err := s.Client.NetworkInspect(ctx, NetworkName, dnetwork.InspectOptions{})
 	if err == nil {
 		bridgeName := "br-" + nw.ID[:12]
 		var subnet netip.Prefix
@@ -251,7 +251,7 @@ func (c *Controller) Cleanup() error {
 			}
 		}
 
-		if err = c.client.NetworkRemove(ctx, NetworkName); err == nil {
+		if err = s.Client.NetworkRemove(ctx, NetworkName); err == nil {
 			slog.Info("Docker network removed.", "name", NetworkName)
 		} else if !errdefs.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("remove Docker network '%s': %w", NetworkName, err))

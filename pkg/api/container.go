@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/netip"
@@ -15,8 +14,7 @@ import (
 )
 
 const (
-	// DockerNetworkName is the name of the Docker network used by uncloud. Keep the value in sync with NetworkName
-	// in internal/machine/docker/manager.go.
+	// DockerNetworkName is the workload bridge on each machine.
 	DockerNetworkName = "uncloud"
 
 	// LabelReservedPrefix is the prefix of labels reserved for Uncloud that users can't set on services and containers.
@@ -140,6 +138,9 @@ func (c *Container) HumanState() (string, error) {
 
 // UncloudNetworkIP returns the IP address of the container in the uncloud Docker network.
 func (c *Container) UncloudNetworkIP() netip.Addr {
+	if c.NetworkSettings == nil {
+		return netip.Addr{}
+	}
 	network, ok := c.NetworkSettings.Networks[DockerNetworkName]
 	if !ok {
 		// Container is not connected to the uncloud Docker network (could be host network).
@@ -152,25 +153,6 @@ func (c *Container) UncloudNetworkIP() netip.Addr {
 	}
 
 	return ip
-}
-
-func (c *Container) UnmarshalJSON(data []byte) error {
-	// A temporary type that's identical to Container but doesn't have the UnmarshalJSON method.
-	type ContainerAlias Container
-
-	var temp ContainerAlias
-	if err := json.Unmarshal(data, &temp); err != nil {
-		return err
-	}
-
-	*c = Container(temp)
-	if c.ContainerJSONBase == nil {
-		return fmt.Errorf("container data is missing mandatory base fields: %s", data)
-	}
-
-	c.Name = strings.TrimPrefix(c.Name, "/")
-
-	return nil
 }
 
 // CreateContainerResponse wraps a container creation response with the container name assigned during creation.
@@ -234,7 +216,7 @@ func (c *ServiceContainer) ServiceMode() string {
 }
 
 // IsHook returns true if the container is a deployment hook (e.g. pre-deploy).
-func (c *ServiceContainer) IsHook() bool {
+func (c ServiceContainer) IsHook() bool {
 	_, ok := c.Config.Labels[LabelHook]
 	return ok
 }
@@ -242,10 +224,10 @@ func (c *ServiceContainer) IsHook() bool {
 // ServicePorts returns the ports this container publishes as part of its service.
 // TODO: return ports from ServiceSpec to allow updating ingress ports without recreating containers.
 func (c *ServiceContainer) ServicePorts() ([]PortSpec, error) {
-	encoded, ok := c.Config.Labels[LabelServicePorts]
-	if !ok {
-		return nil, nil
-	}
+	return ParseServicePorts(c.Config.Labels[LabelServicePorts])
+}
+
+func ParseServicePorts(encoded string) ([]PortSpec, error) {
 	if strings.TrimSpace(encoded) == "" {
 		return nil, nil
 	}
@@ -293,27 +275,6 @@ func (c *ServiceContainer) ConflictingServicePorts(ports []PortSpec) ([]PortSpec
 	}
 
 	return conflicting, nil
-}
-
-// UnmarshalJSON implements custom unmarshalling for ServiceContainer to override the custom unmarshaler
-// of the embedded Container field.
-func (c *ServiceContainer) UnmarshalJSON(data []byte) error {
-	// Unmarshal everything except Container into a temporary struct. Keep this in sync with ServiceContainer.
-	var temp struct {
-		ServiceSpec ServiceSpec
-	}
-	if err := json.Unmarshal(data, &temp); err != nil {
-		return err
-	}
-
-	// Let Container's UnmarshalJSON handle its part.
-	if err := json.Unmarshal(data, &c.Container); err != nil {
-		return err
-	}
-
-	c.ServiceSpec = temp.ServiceSpec
-
-	return nil
 }
 
 // DefaultHealthMonitorPeriod is the default duration (5 seconds) to wait before checking that the container is still
