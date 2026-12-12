@@ -8,8 +8,33 @@ import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service Caddy {
+  // ListCertificates returns public chains and issuer metadata from local Caddy files.
+  rpc ListCertificates(google.protobuf.Empty) returns (ListCertificatesResponse);
+
   // GetConfig retrieves the current Caddy configuration from the machine.
   rpc GetConfig(google.protobuf.Empty) returns (GetCaddyConfigResponse);
+
+  // DrainBackend removes one upstream and verifies the replacement in live and saved configuration.
+  rpc DrainBackend(DrainBackendRequest) returns (DrainBackendResponse);
+}
+
+message DrainBackendResponse {
+  enum Outcome {
+    UNKNOWN = 0;
+    NO_PROXY = 1;
+    CONFIRMED = 2;
+  }
+  Outcome outcome = 1;
+}
+
+message DrainBackendRequest {
+  reserved 1;
+  string service_id = 2;
+  string old_id = 3;
+  string replacement_id = 4;
+  string replacement_ip = 5;
+  string replacement_machine = 6;
+  string replacement_ports = 7;
 }
 
 message GetCaddyConfigResponse {
@@ -19,4 +44,18 @@ message GetCaddyConfigResponse {
   google.protobuf.Timestamp modified_at = 2;
   // Error from the latest unsuccessful reconciliation attempt.
   string last_reconciliation_error = 3;
+}
+
+message ListCertificatesResponse {
+  repeated IssuedCertificate certificates = 1;
+}
+
+message IssuedCertificate {
+  // Subject Alternative Name (SAN) of the certificate. Caddy doesn't issue certificates with multiple SANs.
+  string san = 1;
+  // The PEM-encoding of DER-encoded ASN.1 data for the cert or chain, leaf first.
+  bytes chain = 2;
+  // Any extra information associated with the certificate, usually provided by the issuer implementation.
+  // JSON-encoded, may be absent or null.
+  bytes issuer_data = 3;
 }
