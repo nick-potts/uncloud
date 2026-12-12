@@ -6,8 +6,7 @@ Show round-trip times between machines.
 
 Show round-trip times between machines.
 
-The mesh reports the median and standard deviation of recent RTT samples
-for each machine pair when measurements are available.
+Show the current estimate for each connected Iroh path.
 
 ```
 uc machine rtt [flags]

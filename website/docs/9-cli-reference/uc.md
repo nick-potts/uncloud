@@ -24,7 +24,7 @@ A CLI tool for managing Uncloud resources such as machines, services, and volume
 * [uc images](uc_images.md)	 - List images on machines in the cluster.
 * [uc inspect](uc_inspect.md)	 - Display detailed information on a service.
 * [uc logs](uc_logs.md)	 - View service logs.
-* [uc ls](uc_ls.md)	 - List services.
+* [uc ls](uc_ls.md)	 - List services from this machine’s last-known inventory.
 * [uc machine](uc_machine.md)	 - Manage machines in the cluster.
 * [uc proxy](uc_proxy.md)	 - Proxy a service port to a local port.
 * [uc ps](uc_ps.md)	 - List all service containers.

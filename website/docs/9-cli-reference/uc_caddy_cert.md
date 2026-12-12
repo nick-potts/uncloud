@@ -1,6 +1,6 @@
 # uc caddy cert
 
-Inspect certificates in cluster storage for Caddy.
+Inspect certificates in local Caddy storage.
 
 ## Options
 
@@ -20,5 +20,5 @@ Inspect certificates in cluster storage for Caddy.
 ## See also
 
 * [uc caddy](uc_caddy.md)	 - Manage Caddy reverse proxy service.
-* [uc caddy cert ls](uc_caddy_cert_ls.md)	 - List certificates in cluster storage for Caddy.
+* [uc caddy cert ls](uc_caddy_cert_ls.md)	 - List certificates in local Caddy storage.
 
