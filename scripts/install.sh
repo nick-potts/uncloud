@@ -13,14 +13,10 @@ INSTALL_ONLY=${INSTALL_ONLY:-false}
 INSTALL_BIN_DIR=${INSTALL_BIN_DIR:-/usr/local/bin}
 INSTALL_SYSTEMD_DIR=${INSTALL_SYSTEMD_DIR:-/etc/systemd/system}
 
-UNCLOUD_GITHUB_URL="https://github.com/psviderski/uncloud"
-UNCLOUD_VERSION=${UNCLOUD_VERSION:-latest}
-# Remove the 'v' prefix from the version if it exists.
-UNCLOUD_VERSION=${UNCLOUD_VERSION#v}
 UNCLOUD_USER="uncloud"
 # Add the specified Linux user to group $UNCLOUD_USER to allow the user to run uncloud commands without sudo.
 UNCLOUD_GROUP_ADD_USER=${UNCLOUD_GROUP_ADD_USER:-}
-UNCLOUD_DATA_DIR=${UNCLOUD_DATA_DIR:-/var/lib/uncloud}
+UNCLOUD_DATA_DIR=/var/lib/uncloud-waypost
 
 DOCKER_ALREADY_INSTALLED=false
 CONTAINERD_IMAGE_STORE_ENABLED=false
@@ -159,121 +155,9 @@ create_uncloud_user_and_group() {
 }
 
 install_uncloud_binaries() {
-    local arch
-    local file_arch
-
-    arch=$(uname -m)
-    case $arch in
-        x86_64)
-            file_arch="amd64"
-            ;;
-        aarch64)
-            file_arch="arm64"
-            ;;
-        *)
-            error "Unsupported architecture: ${arch}"
-            ;;
-    esac
-
-    local uncloudd_install_path="${INSTALL_BIN_DIR}/uncloudd"
-    local installed_version=""
-    if [ -f "${uncloudd_install_path}" ]; then
-        installed_version=$("${uncloudd_install_path}" version -o '{{.Version}}' 2>/dev/null || true)
-    fi
-
-    # Decide whether to (re)install based on UNCLOUD_VERSION and the already installed binary, and pick the
-    # download URL for the same channel/tag.
-    local uncloudd_url uninstall_ref
-    local uncloudd_archive_name="uncloudd_linux_${file_arch}.tar.gz"
-
-    case "${UNCLOUD_VERSION}" in
-        nightly)
-            log "⏳ Installing uncloudd from the nightly channel (installed: ${installed_version:-none})..."
-            uncloudd_url="${UNCLOUD_GITHUB_URL}/releases/download/nightly/${uncloudd_archive_name}"
-            # The 'nightly' tag is deleted and recreated on every nightly build, so pin uninstall.sh to main
-            # to avoid racing.
-            uninstall_ref="refs/heads/main"
-            ;;
-        latest)
-            # Resolve the redirect of releases/latest to discover the concrete latest version.
-            local latest_url latest_version
-            latest_url=$(curl -sLI -o /dev/null -w '%{url_effective}' \
-                "${UNCLOUD_GITHUB_URL}/releases/latest" 2>/dev/null || true)
-            latest_version="${latest_url##*/}"
-            latest_version="${latest_version#v}"
-
-            uninstall_ref="refs/tags/v${latest_version}"
-
-            if [ -z "${latest_version}" ] || [ "${latest_version}" = "latest" ]; then
-                warning "Could not resolve the version of the latest release on GitHub."
-                # Fall back to the redirecting URL so curl follows whatever GitHub considers latest.
-                uncloudd_url="${UNCLOUD_GITHUB_URL}/releases/latest/download/${uncloudd_archive_name}"
-                uninstall_ref="refs/heads/main"
-            elif [ -z "${installed_version}" ]; then
-                log "⏳ Installing uncloudd ${latest_version} (latest stable)..."
-                uncloudd_url="${UNCLOUD_GITHUB_URL}/releases/download/v${latest_version}/${uncloudd_archive_name}"
-            elif [ "${installed_version}" = "${latest_version}" ]; then
-                log "✓ uncloudd ${installed_version} is already the latest stable version."
-                return 0
-            else
-                # Substitute '-' with '~' so sort -V treats pre-release versions per SemVer (Debian-style rules):
-                # 0.20.0~nightly-abc < 0.20.0 < 0.21.0~nightly-def.
-                # latest_version is always a clean stable tag from releases/latest, so the substitution is one-sided.
-                local newest
-                newest=$(printf '%s\n%s\n' "${installed_version//-/\~}" "${latest_version}" | sort -V | tail -n1)
-                if [ "${newest}" = "${latest_version}" ]; then
-                    log "⏳ Upgrading uncloudd ${installed_version} → ${latest_version}..."
-                    uncloudd_url="${UNCLOUD_GITHUB_URL}/releases/download/v${latest_version}/${uncloudd_archive_name}"
-                else
-                    log "✓ uncloudd ${installed_version} is newer than the latest stable ${latest_version}, keeping it."
-                    return 0
-                fi
-            fi
-            ;;
-        *)
-            # Explicit version. Install if it differs from the installed one (covers upgrade and downgrade).
-            if [ "${installed_version}" = "${UNCLOUD_VERSION}" ]; then
-                log "✓ uncloudd ${installed_version} matches the requested version, keeping it."
-                return 0
-            fi
-            log "⏳ Installing uncloudd ${UNCLOUD_VERSION} (replacing ${installed_version:-none})..."
-            uncloudd_url="${UNCLOUD_GITHUB_URL}/releases/download/v${UNCLOUD_VERSION}/${uncloudd_archive_name}"
-            uninstall_ref="refs/tags/v${UNCLOUD_VERSION}"
-            ;;
-    esac
-    local uninstall_url="https://raw.githubusercontent.com/psviderski/uncloud/${uninstall_ref}/scripts/uninstall.sh"
-
-    # Create a temporary directory for downloads.
-    local tmp_dir
-    tmp_dir=$(mktemp -d)
-    # Ensure the temporary directory is deleted on script exit.
-    # shellcheck disable=SC2064
-    trap "rm -rf '$tmp_dir'" EXIT
-
-    local uncloudd_download_path="${tmp_dir}/uncloudd.tar.gz"
-    local uninstall_download_path="${tmp_dir}/uninstall.sh"
-
-    log "⏳ Downloading uncloudd binary: ${uncloudd_url}"
-    if ! curl -fsSL -o "${uncloudd_download_path}" "${uncloudd_url}"; then
-        error "Failed to download uncloudd binary."
-    fi
-    tar -xf "${uncloudd_download_path}" --directory "${tmp_dir}"
-    if ! install "${tmp_dir}/uncloudd" "${uncloudd_install_path}"; then
-        error "Failed to install uncloud binary to ${uncloudd_install_path}"
-    fi
-    log "✓ uncloudd binary installed: ${uncloudd_install_path}"
-
-    log "⏳ Downloading uninstall script: ${uninstall_url}"
-    if ! curl -fsSL -o "${uninstall_download_path}" "${uninstall_url}"; then
-        error "Failed to download uninstall script."
-    fi
-    local uninstall_install_path="${INSTALL_BIN_DIR}/uncloud-uninstall"
-    if ! install "${uninstall_download_path}" "${uninstall_install_path}"; then
-        error "Failed to install uninstall.sh script to ${uninstall_install_path}"
-    fi
-    log "✓ uncloud-uninstall script installed: ${uninstall_install_path}"
-
-    # TODO: install uncloud CLI binary and create a uc alias.
+    install -d "${INSTALL_BIN_DIR}"
+    install uncloudd post "${INSTALL_BIN_DIR}/"
+    install uninstall.sh "${INSTALL_BIN_DIR}/uncloud-uninstall"
 }
 
 install_uncloud_systemd() {
@@ -308,7 +192,8 @@ Wants=network-online.target
 
 [Service]
 Type=notify
-ExecStart=${INSTALL_BIN_DIR}/uncloudd
+Environment=PATH=${INSTALL_BIN_DIR}:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=${INSTALL_BIN_DIR}/uncloudd --data-dir ${UNCLOUD_DATA_DIR}
 TimeoutStartSec=20
 Restart=always
 RestartSec=2
@@ -352,6 +237,17 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 verify_system
+cd "$(dirname "$0")"
+sha256sum --check --ignore-missing SHA256SUMS
+[[ -f uninstall.sh ]] || error "Incomplete uc kit."
+[[ ! -e /var/lib/uncloud ]] || error "In-place upgrades from an existing Uncloud installation are unsupported."
+./uncloudd version -o '{{.Version}}'
+# Check the helper and its runtime libraries before replacing either executable.
+(
+    probe=$(mktemp -d)
+    trap 'rm -rf "$probe"' EXIT
+    ./post key "$probe" >/dev/null
+)
 install_prerequisites
 install_docker
 create_uncloud_user_and_group
