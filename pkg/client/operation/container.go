@@ -27,17 +27,21 @@ func (e *ContainerHealthError) Unwrap() error {
 	return e.error
 }
 
-// RunContainerOperation starts a new or previously created replica.
-// Replaces identifies the old replica to retire in this step.
+// RunContainerOperation starts a new or previously created container on a specific machine.
 type RunContainerOperation struct {
-	ServiceID              string
-	Spec                   api.ServiceSpec
-	MachineID, MachineName string
-	CreatedID              string
-	Replaces               *api.ServiceContainer
-	Order                  string
-	SkipHealthMonitor      bool
-	Result                 Backend
+	ServiceID   string
+	Spec        api.ServiceSpec
+	MachineID   string
+	MachineName string
+	// CreatedID is set when resuming a container created by an interrupted deployment.
+	CreatedID string
+	// Replaces is the old container to remove after a successful start.
+	Replaces *api.ServiceContainer
+	// Order specifies whether to stop the old container before or after starting the new one.
+	Order             string
+	SkipHealthMonitor bool
+	// Later removals can refer to Result before Docker assigns the new container ID.
+	Result Backend
 }
 
 func (o *RunContainerOperation) Execute(ctx context.Context, cluster Client) error {
@@ -48,62 +52,58 @@ func (o *RunContainerOperation) Execute(ctx context.Context, cluster Client) err
 		label = "new container"
 	}
 
-	// Prepare the image before interrupting a stop-first service.
-	id, startCtx := o.CreatedID, ctx
-	if id == "" {
+	// CreateContainer also pulls the image. Finish the pull before stopping the old container.
+	containerID := o.CreatedID
+	startCtx := ctx
+	if containerID == "" {
 		resp, err := cli.CreateContainer(ctx, o.ServiceID, o.Spec)
 		if err != nil {
 			return fmt.Errorf("create %s: %w", label, err)
 		}
-		id = resp.ID
-		startCtx = cliprogress.WithEventID(ctx, cliprogress.NewContainerEventID(ctx, resp.Name, o.MachineName))
+		containerID = resp.ID
+		eventID := cliprogress.NewContainerEventID(ctx, resp.Name, o.MachineName)
+		startCtx = cliprogress.WithEventID(ctx, eventID)
 	}
 
 	stopFirst := old != nil && o.Order == api.UpdateOrderStopFirst
-	stopped := false
+	stoppedOld := false
 	if stopFirst {
-		ctr, err := cli.InspectContainer(ctx, old.ID)
+		current, err := cli.InspectContainer(ctx, old.ID)
 		if err != nil {
 			return fmt.Errorf("inspect old container: %w", err)
 		}
-		if ctr.Container.State.Running {
+		if current.Container.State.Running {
 			if err := cli.StopContainer(ctx, old.ID, stopOptions(o.Spec.Container.StopGracePeriod)); err != nil {
 				return fmt.Errorf("stop old container: %w", err)
 			}
-			stopped = true
+			stoppedOld = true
 		}
 	}
 
-	if err := cli.StartContainer(startCtx, id); err != nil {
+	if err := cli.StartContainer(startCtx, containerID); err != nil {
 		return fmt.Errorf("start %s: %w", label, err)
 	}
 	if !o.SkipHealthMonitor {
 		opts := api.WaitContainerHealthyOptions{MonitorPeriod: o.Spec.UpdateConfig.MonitorPeriod}
-		if err := cli.WaitContainerHealthy(startCtx, id, opts); err != nil {
-			name := o.Spec.Name + "/" + stringid.TruncateID(id)
-			if ctx.Err() != nil {
-				// Leave the interrupted replica running for the next deploy.
-				return fmt.Errorf("wait for %s '%s' to become healthy: %w", label, name, ctx.Err())
-			}
-			failure := fmt.Errorf("%s '%s' failed to become healthy: %w", label, name, err)
-			if old != nil {
-				failure = o.rollback(ctx, cli, id, name, stopped, failure)
-			}
-			return &ContainerHealthError{error: failure, ServiceName: o.Spec.Name, ContainerID: id, MachineName: o.MachineName}
+		if err := cli.WaitContainerHealthy(startCtx, containerID, opts); err != nil {
+			return o.handleHealthFailure(ctx, cli, containerID, label, stoppedOld, err)
 		}
 	}
 
-	o.Result.MachineID, o.Result.MachineName = o.MachineID, o.MachineName
-	o.Result.ID, o.Result.Spec = id, o.Spec
+	o.Result.MachineID = o.MachineID
+	o.Result.MachineName = o.MachineName
+	o.Result.ID = containerID
+	o.Result.Spec = o.Spec
 	if old == nil {
 		return nil
 	}
-	if !stopFirst {
-		if old.Healthy() {
-			if err := o.Result.verify(ctx, cluster, *old, false); err != nil {
-				return fmt.Errorf("keeping old container %s: %w", old.ID, err)
-			}
+
+	if !stopFirst && old.Healthy() {
+		if err := o.Result.verifyIngress(ctx, cluster, cli, *old); err != nil {
+			return fmt.Errorf("keeping old container %s: %w", old.ID, err)
 		}
+	}
+	if !stopFirst {
 		if err := cli.StopContainer(ctx, old.ID, stopOptions(o.Spec.Container.StopGracePeriod)); err != nil {
 			return fmt.Errorf("stop old container: %w", err)
 		}
@@ -114,19 +114,39 @@ func (o *RunContainerOperation) Execute(ctx context.Context, cluster Client) err
 	return nil
 }
 
-func (o *RunContainerOperation) rollback(ctx context.Context, cli api.ContainerOperations, id, name string, stopped bool, failure error) error {
-	// Preserve the unhealthy progress line and leave the failed replica for inspection.
-	_ = cli.StopContainer(progress.WithContextWriter(ctx, nil), id, stopOptions(o.Spec.Container.StopGracePeriod))
-	failure = fmt.Errorf("%w. It's stopped and available for inspection. View logs with 'uc logs %s'", failure, name)
-	if !stopped {
-		return failure
+func (o *RunContainerOperation) handleHealthFailure(
+	ctx context.Context, cli api.ContainerOperations, containerID, label string, stoppedOld bool, cause error,
+) error {
+	name := o.Spec.Name + "/" + stringid.TruncateID(containerID)
+	if ctx.Err() != nil {
+		// Leave the interrupted container running so the next deployment can resume it.
+		return fmt.Errorf("wait for %s '%s' to become healthy: %w", label, name, ctx.Err())
 	}
-	old := o.Replaces
-	oldName := old.ServiceSpec.Name + "/" + old.ShortID()
-	if err := cli.StartContainer(ctx, old.ID); err != nil {
-		return fmt.Errorf("%w. Rolled back to old container '%s' but failed to restart it: %w", failure, oldName, err)
+
+	failure := fmt.Errorf("%s '%s' failed to become healthy: %w", label, name, cause)
+	if o.Replaces != nil {
+		// Keep the failed container for inspection without overwriting its Unhealthy progress line.
+		quietCtx := progress.WithContextWriter(ctx, nil)
+		_ = cli.StopContainer(quietCtx, containerID, stopOptions(o.Spec.Container.StopGracePeriod))
+		failure = fmt.Errorf("%w. It's stopped and available for inspection. View logs with 'uc logs %s'", failure, name)
 	}
-	return fmt.Errorf("%w. Rolled back to old container '%s'", failure, oldName)
+
+	if stoppedOld {
+		old := o.Replaces
+		oldName := old.ServiceSpec.Name + "/" + old.ShortID()
+		if err := cli.StartContainer(ctx, old.ID); err != nil {
+			failure = fmt.Errorf("%w. Rolled back to old container '%s' but failed to restart it: %w", failure, oldName, err)
+		} else {
+			failure = fmt.Errorf("%w. Rolled back to old container '%s'", failure, oldName)
+		}
+	}
+
+	return &ContainerHealthError{
+		error:       failure,
+		ServiceName: o.Spec.Name,
+		ContainerID: containerID,
+		MachineName: o.MachineName,
+	}
 }
 
 func (o *RunContainerOperation) Format() string {
@@ -184,36 +204,36 @@ func (o *StopContainerOperation) Format() string {
 		o.MachineName
 }
 
-// Backend identifies the container retained by a rolling plan. A preceding
-// run or replacement fills in the ID when the plan moves a replica.
+// Backend identifies the replacement that must be ready before a healthy container can be removed.
 type Backend struct {
-	MachineID, MachineName, ID string
-	Spec                       api.ServiceSpec
-	Proxies                    []string
+	MachineID   string
+	MachineName string
+	ID          string
+	Spec        api.ServiceSpec
+	// Proxies are the machine IDs of the Caddy instances that must confirm the new route.
+	Proxies []string
 }
 
-func (b Backend) verify(ctx context.Context, cluster Client, old api.ServiceContainer, wait bool) error {
-	cli := cluster.OnMachine(b.MachineID, b.MachineName, b.Spec.Name)
-	service := old.ServiceID()
-	if wait {
-		opts := api.WaitContainerHealthyOptions{MonitorPeriod: b.Spec.UpdateConfig.MonitorPeriod}
-		if err := cli.WaitContainerHealthy(ctx, b.ID, opts); err != nil {
-			return fmt.Errorf("wait for retained container %s: %w", b.ID, err)
-		}
-	}
+func (b Backend) verifyIngress(
+	ctx context.Context, cluster Client, owner api.ContainerOperations, old api.ServiceContainer,
+) error {
 	if !usesCaddy(old.ServiceSpec) && !usesCaddy(b.Spec) {
 		return ctx.Err()
 	}
+
 	inspect := func() (api.MachineServiceContainer, error) {
-		mc, err := cli.InspectContainer(ctx, b.ID)
+		replacement, err := owner.InspectContainer(ctx, b.ID)
 		if err != nil {
-			return mc, err
+			return replacement, err
 		}
-		if mc.MachineID != b.MachineID || mc.Container.ID != b.ID || mc.Container.ServiceID() != service || !mc.Container.Healthy() {
-			return mc, fmt.Errorf("replacement %s is missing or unhealthy", b.ID)
+		ctr := replacement.Container
+		if replacement.MachineID != b.MachineID || ctr.ID != b.ID ||
+			ctr.ServiceID() != old.ServiceID() || !ctr.Healthy() {
+			return replacement, fmt.Errorf("replacement %s is missing or unhealthy", b.ID)
 		}
-		return mc, nil
+		return replacement, nil
 	}
+
 	before, err := inspect()
 	if err != nil {
 		return err
@@ -222,14 +242,18 @@ func (b Backend) verify(ctx context.Context, cluster Client, old api.ServiceCont
 	if err != nil || !api.PortsEqual(ports, b.Spec.Ports) {
 		return fmt.Errorf("replacement %s does not publish the planned ports", b.ID)
 	}
-	if err = cluster.DrainBackend(ctx, old.ID, before, b.Proxies); err != nil {
+
+	if err := cluster.DrainBackend(ctx, old.ID, before, b.Proxies); err != nil {
 		return err
 	}
+
+	// Docker can restart the replacement or change its IP while Caddy loads the route.
 	after, err := inspect()
 	if err != nil {
 		return err
 	}
-	if before.Container.UncloudNetworkIP() != after.Container.UncloudNetworkIP() || before.Container.State.StartedAt != after.Container.State.StartedAt {
+	if before.Container.UncloudNetworkIP() != after.Container.UncloudNetworkIP() ||
+		before.Container.State.StartedAt != after.Container.State.StartedAt {
 		return fmt.Errorf("replacement %s changed during ingress verification", b.ID)
 	}
 	return ctx.Err()
@@ -256,10 +280,11 @@ type RemoveContainerOperation struct {
 
 func (o *RemoveContainerOperation) Execute(ctx context.Context, cluster Client) error {
 	if o.Replacement != nil {
-		if err := o.Replacement.verify(ctx, cluster, o.Container, true); err != nil {
+		if err := o.waitForReplacement(ctx, cluster); err != nil {
 			return fmt.Errorf("keeping old container %s: %w", o.Container.ID, err)
 		}
 	}
+
 	cli := cluster.OnMachine(o.MachineID, o.MachineName, o.Container.ServiceSpec.Name)
 	err := cli.StopContainer(ctx, o.Container.ID, stopOptions(o.StopGracePeriod))
 	if err != nil && !errors.Is(err, api.ErrNotFound) {
@@ -274,6 +299,17 @@ func (o *RemoveContainerOperation) Execute(ctx context.Context, cluster Client) 
 	}
 
 	return nil
+}
+
+// A previous deployment may have started the replacement but never observed it becoming healthy.
+func (o *RemoveContainerOperation) waitForReplacement(ctx context.Context, cluster Client) error {
+	replacement := o.Replacement
+	owner := cluster.OnMachine(replacement.MachineID, replacement.MachineName, replacement.Spec.Name)
+	opts := api.WaitContainerHealthyOptions{MonitorPeriod: replacement.Spec.UpdateConfig.MonitorPeriod}
+	if err := owner.WaitContainerHealthy(ctx, replacement.ID, opts); err != nil {
+		return fmt.Errorf("wait for retained container %s: %w", replacement.ID, err)
+	}
+	return replacement.verifyIngress(ctx, cluster, owner, o.Container)
 }
 
 func (o *RemoveContainerOperation) Format() string {

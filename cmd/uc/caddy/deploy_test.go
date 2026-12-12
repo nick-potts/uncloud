@@ -144,120 +144,16 @@ func TestResolveDeploymentOptions(t *testing.T) {
 }
 
 func TestDeploymentWarnings(t *testing.T) {
-	t.Parallel()
-
-	const (
-		defaultImage = client.CaddyImage + ":0.1.3"
-		customImage  = "example.com/caddy:1.2.3"
-		localConfig  = "{\n\tdebug\n}"
-		override     = "doesn't manage this caddy service yet"
-		storage      = "certificate storage changes from"
-		keepStorage  = "To keep the current storage"
-		module       = "must include the Uncloud storage module"
-	)
-	managed := map[string]string{api.LabelCaddyManaged: ""}
-
-	service := func(image, config string, labels map[string]string) api.ServiceSpec {
-		spec := api.ServiceSpec{
-			Name:      client.CaddyServiceName,
-			Container: api.ContainerSpec{Image: image},
-			Labels:    labels,
-		}
-		if config != "" {
-			spec.Caddy = &api.CaddySpec{Config: config}
-		}
-		return spec
-	}
-
-	tests := []struct {
-		name    string
-		current api.ServiceSpec
-		target  api.ServiceSpec
-		opts    deployOptions
-		want    []string
-		notWant []string
-	}{
-		{
-			name:    "new service with defaults has no warnings",
-			target:  service(defaultImage, client.DefaultCaddyConfig, managed),
-			notWant: []string{override, storage, module},
-		},
-		{
-			name:    "new service with a custom image",
-			target:  service(customImage, client.DefaultCaddyConfig, managed),
-			want:    []string{module},
-			notWant: []string{override, storage},
-		},
-		{
-			name:    "service that isn't managed moves to cluster storage",
-			current: service("caddy:2.11.4", "", nil),
-			target:  service(defaultImage, client.DefaultCaddyConfig, managed),
-			want:    []string{override, "from local to cluster", keepStorage},
-			notWant: []string{module},
-		},
-		{
-			name:    "service that isn't managed already uses cluster storage",
-			current: service(defaultImage, client.DefaultCaddyConfig, nil),
-			target:  service(defaultImage, client.DefaultCaddyConfig, managed),
-			want:    []string{override},
-			notWant: []string{storage, module},
-		},
-		{
-			name:    "managed service without changes has no warnings",
-			current: service(defaultImage, client.DefaultCaddyConfig, managed),
-			target:  service(defaultImage, client.DefaultCaddyConfig, managed),
-			notWant: []string{override, storage, module},
-		},
-		{
-			name:    "managed service upgrades the default image",
-			current: service(client.CaddyImage+":0.1.2", client.DefaultCaddyConfig, managed),
-			target:  service(defaultImage, client.DefaultCaddyConfig, managed),
-			notWant: []string{override, storage, module},
-		},
-		{
-			name:    "custom caddyfile moves to local storage",
-			current: service(defaultImage, client.DefaultCaddyConfig, managed),
-			target:  service(defaultImage, localConfig, managed),
-			opts:    deployOptions{caddyfile: "global.Caddyfile", caddyfileChanged: true},
-			want:    []string{"from cluster to local"},
-			notWant: []string{override, keepStorage, module},
-		},
-		{
-			name:    "other storage module is named",
-			current: service(defaultImage, "{\n\tstorage redis\n}", managed),
-			target:  service(defaultImage, client.DefaultCaddyConfig, managed),
-			want:    []string{"from 'redis' to cluster", keepStorage},
-		},
-		{
-			name:    "custom image is unchanged with the same config",
-			current: service(customImage, client.DefaultCaddyConfig, managed),
-			target:  service(customImage, client.DefaultCaddyConfig, managed),
-			notWant: []string{override, storage, module},
-		},
-		{
-			name:    "custom image receives a changed default config",
-			current: service(customImage, "{\n\tstorage uncloud\n\tdebug\n}", managed),
-			target:  service(customImage, client.DefaultCaddyConfig, managed),
-			want:    []string{module},
-			notWant: []string{override, storage},
-		},
-		{
-			name:    "custom image with local storage",
-			current: service(defaultImage, localConfig, managed),
-			target:  service(customImage, localConfig, managed),
-			notWant: []string{override, storage, module},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			warnings := strings.Join(deploymentWarnings(tt.current, tt.target, tt.opts), "\n")
-			for _, want := range tt.want {
-				assert.Contains(t, warnings, want)
-			}
-			for _, notWant := range tt.notWant {
-				assert.NotContains(t, warnings, notWant)
-			}
-		})
-	}
+	current := api.ServiceSpec{Name: "caddy", Caddy: &api.CaddySpec{Config: "{\n storage redis\n}"}}
+	target := api.ServiceSpec{Name: "caddy"}
+	warnings := strings.Join(deploymentWarnings(current, target, deployOptions{}), "\n")
+	assert.Contains(t, warnings, "doesn't manage")
+	assert.Contains(t, warnings, "from 'redis' to local")
+	assert.Contains(t, warnings, "--caddyfile")
+	current.Labels = map[string]string{api.LabelCaddyManaged: ""}
+	assert.Empty(t, deploymentWarnings(current, current, deployOptions{}))
+	assert.Empty(t, deploymentWarnings(api.ServiceSpec{}, target, deployOptions{}))
+	warnings = strings.Join(deploymentWarnings(current, target, deployOptions{caddyfileChanged: true}), "\n")
+	assert.Contains(t, warnings, "from 'redis' to local")
+	assert.NotContains(t, warnings, "--caddyfile")
 }

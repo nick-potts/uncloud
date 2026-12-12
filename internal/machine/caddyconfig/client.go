@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -101,11 +102,27 @@ func (c *CaddyAdminClient) Load(ctx context.Context, caddyfile string) error {
 
 // LoadJSON loads a JSON configuration into the Caddy instance.
 func (c *CaddyAdminClient) LoadJSON(ctx context.Context, jsonConfig string) error {
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://localhost/load", strings.NewReader(jsonConfig))
+	// A timed-out POST can outlive our local reconciliation lock. Caddy
+	// compares the ETag under its own config lock before applying the write.
+	live, err := c.current(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, live.Body)
+	live.Body.Close()
+	if err != nil {
+		return err
+	}
+	tag := live.Header.Get("ETag")
+	if tag == "" {
+		return fmt.Errorf("Caddy did not return a configuration ETag")
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://localhost/config/", strings.NewReader(jsonConfig))
 	if err != nil {
 		return fmt.Errorf("create load request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("If-Match", tag)
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -138,4 +155,40 @@ func (c *CaddyAdminClient) LoadJSON(ctx context.Context, jsonConfig string) erro
 func (c *CaddyAdminClient) Validate(ctx context.Context, caddyfile string) error {
 	_, err := c.Adapt(ctx, caddyfile)
 	return err
+}
+
+func (c *CaddyAdminClient) current(ctx context.Context) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/config/", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("read live Caddy configuration: %s", resp.Status)
+	}
+	return resp, nil
+}
+
+// VerifyLoaded checks the active configuration against the adapted JSON.
+func (c *CaddyAdminClient) VerifyLoaded(ctx context.Context, expected string) error {
+	resp, err := c.current(ctx)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var live, want any
+	if err = json.NewDecoder(resp.Body).Decode(&live); err != nil {
+		return err
+	}
+	if err = json.Unmarshal([]byte(expected), &want); err != nil {
+		return err
+	}
+	if want == nil || !reflect.DeepEqual(live, want) {
+		return fmt.Errorf("live Caddy configuration differs from saved route")
+	}
+	return nil
 }

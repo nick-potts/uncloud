@@ -15,7 +15,7 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/psviderski/uncloud/internal/machine/store"
+	"github.com/docker/docker/pkg/stringid"
 	"github.com/psviderski/uncloud/pkg/api"
 )
 
@@ -41,15 +41,60 @@ http:// {
 {{- if or .HTTPHostUpstreams .HTTPSHostUpstreams }}
 
 # Sites generated from service ports.{{end}}
+{{- if and .Peers .HTTPSHostUpstreams }}
+
+# Caddy answers local challenges before routing. Peer misses stop here.
+http://:9080 {
+	respond 404
+}
+
+(http_challenge) {
+	@challenge {
+		method GET
+		path_regexp ^/[.]well-known/acme-challenge/[A-Za-z0-9_-]{22,128}$
+	}
+	handle @challenge {
+		route {
+			{{- range .Peers }}
+			reverse_proxy {{.}}:9080 {
+				method GET
+				header_up -*
+				header_up Host {host}
+				rewrite {path}?
+				transport http {
+					dial_timeout 1s
+					response_header_timeout 2s
+				}
+				@miss status 3xx 4xx 5xx
+				handle_response @miss {
+				}
+			}
+			{{- end }}
+			respond 404
+		}
+	}
+}{{end}}
 {{- range $hostname, $upstreams := .HTTPHostUpstreams}}
 
 http://{{$hostname}} {
+	{{- if and $hostname $.Peers (index $.HTTPSHostUpstreams $hostname) }}
+	import http_challenge
+	{{- end }}
 	reverse_proxy {{join $upstreams " "}} {
 		import common_proxy
 	}
 	log
 }{{end}}
 {{- range $hostname, $upstreams := .HTTPSHostUpstreams}}
+
+{{- if and $hostname $.Peers (not (index $.HTTPHostUpstreams $hostname)) }}
+
+http://{{$hostname}} {
+	import http_challenge
+	handle {
+		redir https://{host}{uri} 308
+	}
+}{{end}}
 
 https://{{$hostname}} {
 	reverse_proxy {{join $upstreams " "}} {
@@ -118,31 +163,27 @@ func NewCaddyfileGenerator(
 // application custom Caddy configs are logged and skipped.
 func (g *CaddyfileGenerator) Generate(
 	ctx context.Context,
-	caddyCtr api.ServiceContainer,
-	records []store.ContainerRecord,
+	caddyCtr api.Replica,
+	containers []api.Replica,
+	peers []string,
 	bootstrap bool,
 ) (string, error) {
-	records = slices.Clone(records)
-	// Sort records by local machine first, then by service name and creation time. Placing containers on the local
+	containers = slices.Clone(containers)
+	// Sort containers by local machine first, then by service name and creation time. Placing containers on the local
 	// machine first lets user-defined Caddy configs pair this ordering with the "first" lb_policy to always send
 	// traffic to the same-host replica (skipping the cross-machine hop) and only fall back to remote upstreams when
 	// the local one is unhealthy.
 	// The service name, creation time, and container ID tiebreakers keep the file stable across regenerations.
-	slices.SortStableFunc(records, func(a, b store.ContainerRecord) int {
+	slices.SortStableFunc(containers, func(a, b api.Replica) int {
 		return cmp.Or(
 			g.localMachineRank(a.MachineID)-g.localMachineRank(b.MachineID),
-			strings.Compare(a.Container.ServiceName(), b.Container.ServiceName()),
-			a.Container.CreatedTime().Compare(b.Container.CreatedTime()),
-			strings.Compare(a.Container.ID, b.Container.ID),
+			strings.Compare(a.ServiceName, b.ServiceName),
+			a.Created.Compare(b.Created),
+			strings.Compare(a.ID, b.ID),
 		)
 	})
 
-	containers := make([]api.ServiceContainer, len(records))
-	for i, cr := range records {
-		containers[i] = cr.Container
-	}
-
-	caddyfile, err := g.generateBaseFromPorts(containers)
+	caddyfile, err := g.generateBaseFromPorts(containers, peers)
 	if err != nil {
 		return "", fmt.Errorf("generate base Caddyfile from service ports: %w", err)
 	}
@@ -152,24 +193,24 @@ func (g *CaddyfileGenerator) Generate(
 	// Track validation errors for reporting.
 	var configErrors []string
 
-	if caddyCtr.ServiceSpec.CaddyConfig() != "" {
+	if caddyCtr.Caddy != "" {
 		// Render the custom global Caddy config as a Go template with the upstreams.
 		tmplCtx := templateContext{
-			Name:      caddyCtr.ServiceName(),
+			Name:      caddyCtr.ServiceName,
 			Upstreams: upstreams,
 		}
-		renderedConfig, err := renderCaddyfile(tmplCtx, caddyCtr.ServiceSpec.CaddyConfig())
+		renderedConfig, err := renderCaddyfile(tmplCtx, caddyCtr.Caddy)
 		if err != nil {
 			return "", fmt.Errorf(
 				"render template directives in user-defined global Caddy config from Caddy container %s: %w",
-				caddyCtr.ShortID(), err)
+				stringid.TruncateID(caddyCtr.ID), err)
 		}
 		caddyfileCandidate := fmt.Sprintf("# User-defined global config from service '%s'.\n%s\n\n%s",
-			caddyCtr.ServiceName(), renderedConfig, caddyfile)
+			caddyCtr.ServiceName, renderedConfig, caddyfile)
 		if !bootstrap && g.validator != nil {
 			if err = g.validator.Validate(ctx, caddyfileCandidate); err != nil {
 				return "", fmt.Errorf("validate user-defined global Caddy config from Caddy container %s: %w",
-					caddyCtr.ShortID(), err)
+					stringid.TruncateID(caddyCtr.ID), err)
 			}
 		}
 		caddyfile = caddyfileCandidate
@@ -182,14 +223,14 @@ func (g *CaddyfileGenerator) Generate(
 	// There could be multiple service containers for the same service with different custom Caddy configs, for example,
 	// if the service has been partially updated. The most recent container for each service defines the current custom
 	// Caddy config for that service.
-	latestServiceContainers := make(map[string]api.ServiceContainer, len(containers))
+	latestServiceContainers := make(map[string]api.Replica, len(containers))
 	for _, ctr := range containers {
-		if latest, ok := latestServiceContainers[ctr.ServiceName()]; ok {
-			if ctr.CreatedTime().Compare(latest.CreatedTime()) > 0 {
-				latestServiceContainers[ctr.ServiceName()] = ctr
+		if latest, ok := latestServiceContainers[ctr.ServiceName]; ok {
+			if ctr.Created.Compare(latest.Created) > 0 {
+				latestServiceContainers[ctr.ServiceName] = ctr
 			}
 		} else {
-			latestServiceContainers[ctr.ServiceName()] = ctr
+			latestServiceContainers[ctr.ServiceName] = ctr
 		}
 	}
 	sortedServiceNames := slices.Sorted(maps.Keys(latestServiceContainers))
@@ -203,7 +244,7 @@ func (g *CaddyfileGenerator) Generate(
 		}
 
 		ctr := latestServiceContainers[serviceName]
-		if ctr.ServiceSpec.CaddyConfig() == "" {
+		if ctr.Caddy == "" {
 			continue
 		}
 
@@ -212,7 +253,7 @@ func (g *CaddyfileGenerator) Generate(
 			Name:      serviceName,
 			Upstreams: upstreams,
 		}
-		renderedConfig, err := renderCaddyfile(tmplCtx, ctr.ServiceSpec.CaddyConfig())
+		renderedConfig, err := renderCaddyfile(tmplCtx, ctr.Caddy)
 		if err != nil {
 			g.log.Error("Failed to render template directives in user-defined Caddy config for service, skipping it.",
 				"service", serviceName, "err", err)
@@ -260,7 +301,7 @@ func (g *CaddyfileGenerator) localMachineRank(machineID string) int {
 	return 1
 }
 
-func (g *CaddyfileGenerator) generateBaseFromPorts(containers []api.ServiceContainer) (string, error) {
+func (g *CaddyfileGenerator) generateBaseFromPorts(containers []api.Replica, peers []string) (string, error) {
 	httpHostUpstreams, httpsHostUpstreams := httpUpstreamsFromPorts(containers)
 
 	funcs := template.FuncMap{"join": strings.Join}
@@ -270,11 +311,13 @@ func (g *CaddyfileGenerator) generateBaseFromPorts(containers []api.ServiceConta
 	}
 
 	data := struct {
+		Peers              []string
 		VerifyPath         string
 		VerifyResponse     string
 		HTTPHostUpstreams  map[string][]string
 		HTTPSHostUpstreams map[string][]string
 	}{
+		Peers:              peers,
 		VerifyPath:         VerifyPath,
 		VerifyResponse:     g.machineID,
 		HTTPHostUpstreams:  httpHostUpstreams,
@@ -291,19 +334,19 @@ func (g *CaddyfileGenerator) generateBaseFromPorts(containers []api.ServiceConta
 
 // httpUpstreamsFromPorts extracts upstreams for HTTP and HTTPS protocols from the published ports of the provided
 // service containers. It's expected that all containers are healthy.
-func httpUpstreamsFromPorts(containers []api.ServiceContainer) (map[string][]string, map[string][]string) {
+func httpUpstreamsFromPorts(containers []api.Replica) (map[string][]string, map[string][]string) {
 	// Maps hostnames to lists of upstreams (container IP:port pairs).
 	httpHostUpstreams := make(map[string][]string)
 	httpsHostUpstreams := make(map[string][]string)
 	for _, ctr := range containers {
-		ip := ctr.UncloudNetworkIP()
+		ip := ctr.IP
 		if !ip.IsValid() {
 			// Container is not connected to the uncloud Docker network (could be host network).
 			continue
 		}
 		log := slog.With("container", ctr.ID)
 
-		ports, err := ctr.ServicePorts()
+		ports, err := api.ParseServicePorts(ctr.Ports)
 		if err != nil {
 			log.Error("Failed to parse service ports for container.", "err", err)
 			continue
@@ -334,16 +377,16 @@ func httpUpstreamsFromPorts(containers []api.ServiceContainer) (map[string][]str
 
 // serviceUpstreams creates a map of service names to their container IPs.
 // Only includes containers connected to the uncloud Docker network.
-func serviceUpstreams(containers []api.ServiceContainer) map[string][]string {
+func serviceUpstreams(containers []api.Replica) map[string][]string {
 	upstreams := make(map[string][]string)
 	for _, ctr := range containers {
-		ip := ctr.UncloudNetworkIP()
+		ip := ctr.IP
 		if !ip.IsValid() {
 			// Container is not connected to the uncloud Docker network (could be host network).
 			continue
 		}
 
-		serviceName := ctr.ServiceName()
+		serviceName := ctr.ServiceName
 		upstreams[serviceName] = append(upstreams[serviceName], ip.String())
 	}
 

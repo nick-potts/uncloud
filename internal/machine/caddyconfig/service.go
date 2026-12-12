@@ -10,6 +10,8 @@ import (
 
 // Service provides methods to interact with the Caddy configuration on the machine.
 type Service struct {
+	reconcile               sync.Mutex
+	controller              *Controller
 	configDir               string
 	mu                      sync.RWMutex
 	lastReconciliationError error

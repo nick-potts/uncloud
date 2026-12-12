@@ -3,6 +3,7 @@ package caddyconfig
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"regexp"
 	"strings"
 	"testing"
@@ -11,7 +12,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
 	"github.com/psviderski/uncloud/internal/machine/docker"
-	"github.com/psviderski/uncloud/internal/machine/store"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -49,18 +49,18 @@ http:// {
 func TestCaddyfileGenerator(t *testing.T) {
 	tests := []struct {
 		name       string
-		containers []store.ContainerRecord
+		containers []api.Replica
 		want       string
 		wantErr    bool
 	}{
 		{
 			name:       "empty containers",
-			containers: []store.ContainerRecord{},
+			containers: []api.Replica{},
 			want:       testCaddyfileHeader,
 		},
 		{
 			name: "HTTP container",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(newContainer("10.210.0.2", "app.example.com:8080/http"), "mach1"),
 			},
 			want: testCaddyfileHeader + `
@@ -76,7 +76,7 @@ http://app.example.com {
 		},
 		{
 			name: "load balancing multiple containers",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(newContainer("10.210.0.2", "app.example.com:8080/http"), "mach1"),
 				newContainerRecord(newContainer("10.210.0.3", "app.example.com:8080/http"), "mach1"),
 			},
@@ -93,7 +93,7 @@ http://app.example.com {
 		},
 		{
 			name: "HTTPS container",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(newContainer("10.210.0.2", "secure.example.com:8000/https"), "mach1"),
 			},
 			want: testCaddyfileHeader + `
@@ -109,7 +109,7 @@ https://secure.example.com {
 		},
 		{
 			name: "mixed HTTP and HTTPS",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(
 					newContainer("10.210.0.2",
 						"app.example.com:8080/http",
@@ -163,7 +163,7 @@ https://secure.example.com {
 		},
 		{
 			name: "local machine upstreams listed first",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(newContainer("10.210.0.2", "app.example.com:8080/http"), "mach1"),
 				newContainerRecord(newContainer("10.210.1.2", "app.example.com:8080/http"), "test-machine-id"),
 				newContainerRecord(newContainer("10.210.2.2", "app.example.com:8080/http"), "mach2"),
@@ -182,21 +182,21 @@ http://app.example.com {
 		},
 		{
 			name: "container without uncloud network ignored",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(newContainerWithoutNetwork("ignored.example.com:8080/http"), "mach1"),
 			},
 			want: testCaddyfileHeader,
 		},
 		{
 			name: "container with invalid port ignored",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(newContainer("10.210.0.2", "invalid-port"), "mach1"),
 			},
 			want: testCaddyfileHeader,
 		},
 		{
 			name: "containers with unsupported protocols and host mode ignored",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecord(newContainer("10.210.0.2", "5000/tcp"), "mach1"),
 				newContainerRecord(newContainer("10.210.0.3", "5000/udp"), "mach1"),
 				newContainerRecord(newContainer("10.210.0.4", "80:8080/tcp@host"), "mach1"),
@@ -211,8 +211,8 @@ http://app.example.com {
 			validator := NewMockCaddyfileValidator(t)
 			generator := NewCaddyfileGenerator("test-machine-id", "test-machine", validator, nil)
 
-			caddyCtr := newContainerRecordWithCaddyConfig("caddy", "10.210.0.1", "", "", time.Now()).Container
-			config, err := generator.Generate(ctx, caddyCtr, tt.containers, false)
+			caddyCtr := newContainerRecordWithCaddyConfig("caddy", "10.210.0.1", "", "", time.Now())
+			config, err := generator.Generate(ctx, caddyCtr, tt.containers, nil, false)
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -228,13 +228,13 @@ http://app.example.com {
 func TestCaddyfileGeneratorWithCustomConfigs(t *testing.T) {
 	tests := []struct {
 		name       string
-		containers []store.ContainerRecord
+		containers []api.Replica
 		want       string
 		wantErr    bool
 	}{
 		{
 			name: "caddy service with valid global config",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"caddy",
 					"10.210.0.2",
@@ -274,7 +274,7 @@ http:// {
 		},
 		{
 			name: "regular service with valid custom config",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"web",
 					"10.210.0.2",
@@ -296,7 +296,7 @@ web.example.com {
 		},
 		{
 			name: "service with invalid config is skipped",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"bad-service",
 					"10.210.0.2",
@@ -315,7 +315,7 @@ bad.config.com {
 		},
 		{
 			name: "service with invalid config template is skipped",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"bad-template",
 					"10.210.0.2",
@@ -334,7 +334,7 @@ bad.template.com {
 		},
 		{
 			name: "caddy service with invalid global config aborts",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"caddy",
 					"10.210.0.2",
@@ -350,7 +350,7 @@ localhost {
 		},
 		{
 			name: "caddy service on different machine is ignored",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"caddy",
 					"10.210.0.2",
@@ -366,7 +366,7 @@ localhost {
 		},
 		{
 			name: "multiple services with mixed valid and invalid configs",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"api",
 					"10.210.0.2",
@@ -413,7 +413,7 @@ web.example.com {
 		},
 		{
 			name: "combined: caddy global config + service configs + ports",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"caddy",
 					"10.210.0.1",
@@ -482,7 +482,7 @@ api.example.com {
 		},
 		{
 			name: "service with template directives using upstreams",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"web",
 					"10.210.0.2",
@@ -517,7 +517,7 @@ web.example.com {
 		},
 		{
 			name: "only most recent container config is used per service",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"web",
 					"10.210.0.2",
@@ -549,7 +549,7 @@ new.example.com {
 		},
 		{
 			name: "compound test: upstreams variants, global caddy, and multi-machine services",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				// Global Caddy service on test-machine-id
 				newContainerRecordWithCaddyConfig(
 					"caddy",
@@ -785,7 +785,7 @@ web-v2.example.com {
 		},
 		{
 			name: "invalid global aborts before application configs",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"caddy",
 					"10.210.0.1",
@@ -844,7 +844,7 @@ invalid.example.com {
 			generator := NewCaddyfileGenerator("test-machine-id", "test-machine", validator, nil)
 
 			caddyCtr := caddyContainerFromTestContainers(tt.containers)
-			config, err := generator.Generate(ctx, caddyCtr, tt.containers, false)
+			config, err := generator.Generate(ctx, caddyCtr, tt.containers, nil, false)
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -861,12 +861,12 @@ func TestCaddyfileGeneratorBootstrap(t *testing.T) {
 	// Bootstrap keeps the local Caddy container's globals and generated routes, but omits application custom configs.
 	tests := []struct {
 		name       string
-		containers []store.ContainerRecord
+		containers []api.Replica
 		want       string
 	}{
 		{
 			name: "global config retained and application custom configs skipped",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithCaddyConfig(
 					"caddy",
 					"10.210.0.1",
@@ -915,7 +915,7 @@ http://api.example.com {
 		},
 		{
 			name: "no containers with x-caddy configs",
-			containers: []store.ContainerRecord{
+			containers: []api.Replica{
 				newContainerRecordWithPorts(
 					"api",
 					"10.210.0.3",
@@ -946,7 +946,7 @@ http://api.example.com {
 			generator := NewCaddyfileGenerator("test-machine-id", "test-machine", validator, nil)
 
 			caddyContainer := caddyContainerFromTestContainers(tt.containers)
-			config, err := generator.Generate(ctx, caddyContainer, tt.containers, true)
+			config, err := generator.Generate(ctx, caddyContainer, tt.containers, nil, true)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.want, normaliseGeneratedTimestamp(config), "Generated Caddyfile doesn't match")
@@ -968,7 +968,7 @@ func TestCaddyfileGenerator_ValidatorTransportErrorAbortsGeneration(t *testing.T
 	)
 
 	_, err := generator.Generate(context.Background(), caddyContainerFromTestContainers(nil),
-		[]store.ContainerRecord{app}, false)
+		[]api.Replica{app}, nil, false)
 	require.ErrorContains(t, err, "socket disappeared")
 }
 
@@ -1018,85 +1018,28 @@ func newContainerWithoutNetwork(ports ...string) api.ServiceContainer {
 	}}}
 }
 
-func newContainerRecord(ctr api.ServiceContainer, machineID string) store.ContainerRecord {
-	return store.ContainerRecord{
-		Container: ctr,
-		MachineID: machineID,
+func newContainerRecord(ctr api.ServiceContainer, machineID string) api.Replica {
+	r := ctr.Replica()
+	r.MachineID = machineID
+	return r
+}
+
+func newContainerRecordWithCaddyConfig(serviceName, ip, caddyConfig, machineID string, created time.Time) api.Replica {
+	return api.Replica{
+		MachineID: machineID, ID: serviceName + "-" + ip, ServiceName: serviceName,
+		IP: netip.MustParseAddr(ip), Caddy: strings.TrimSpace(caddyConfig), Created: created.UTC(), Running: true, Healthy: true, Accepting: true,
 	}
 }
 
-func newContainerRecordWithCaddyConfig(serviceName, ip, caddyConfig, machineID string, created time.Time) store.ContainerRecord {
-	return store.ContainerRecord{
-		Container: api.ServiceContainer{
-			Container: api.Container{
-				InspectResponse: container.InspectResponse{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: serviceName + "-" + ip, // Add ID for stable sorting
-						State: &container.State{
-							Running: true,
-						},
-						Created: created.UTC().Format(time.RFC3339Nano),
-					},
-					NetworkSettings: &container.NetworkSettings{
-						Networks: map[string]*network.EndpointSettings{
-							docker.NetworkName: {
-								IPAddress: ip,
-							},
-						},
-					},
-					Config: &container.Config{
-						Labels: map[string]string{
-							api.LabelServiceName: serviceName,
-						},
-					},
-				},
-			},
-			ServiceSpec: api.ServiceSpec{
-				Caddy: &api.CaddySpec{
-					Config: caddyConfig,
-				},
-			},
-		},
-		MachineID: machineID,
-	}
-}
-
-func newContainerRecordWithPorts(serviceName, ip string, ports []string, machineID string) store.ContainerRecord {
-	portsLabel := strings.Join(ports, ",")
-	return store.ContainerRecord{
-		Container: api.ServiceContainer{
-			Container: api.Container{
-				InspectResponse: container.InspectResponse{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: serviceName + "-" + ip, // Add ID for stable sorting
-						State: &container.State{
-							Running: true,
-						},
-						Created: time.Now().UTC().Format(time.RFC3339Nano),
-					},
-					NetworkSettings: &container.NetworkSettings{
-						Networks: map[string]*network.EndpointSettings{
-							docker.NetworkName: {
-								IPAddress: ip,
-							},
-						},
-					},
-					Config: &container.Config{
-						Labels: map[string]string{
-							api.LabelServiceName:  serviceName,
-							api.LabelServicePorts: portsLabel,
-						},
-					},
-				},
-			},
-		},
-		MachineID: machineID,
-	}
+func newContainerRecordWithPorts(serviceName, ip string, ports []string, machineID string) api.Replica {
+	r := newContainerRecordWithCaddyConfig(serviceName, ip, "", machineID, time.Now())
+	r.Ports = strings.Join(ports, ",")
+	return r
 }
 
 // caddyContainerFromTestContainers returns the local Caddy container from the provided test containers,
 // or creates a default one if not found.
-func caddyContainerFromTestContainers(records []store.ContainerRecord) api.ServiceContainer {
+func caddyContainerFromTestContainers(records []api.Replica) api.Replica {
 	if caddyCtr := selectLocalCaddyContainer(records, "test-machine-id"); caddyCtr != nil {
 		return *caddyCtr
 	}
@@ -1106,5 +1049,5 @@ func caddyContainerFromTestContainers(records []store.ContainerRecord) api.Servi
 		"",
 		"test-machine-id",
 		time.Now(),
-	).Container
+	)
 }

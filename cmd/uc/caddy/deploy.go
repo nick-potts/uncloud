@@ -12,13 +12,12 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/docker/cli/cli/streams"
 	"github.com/docker/compose/v2/pkg/progress"
-	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/completion"
 	"github.com/psviderski/uncloud/internal/cli/tui"
-	"github.com/psviderski/uncloud/internal/version"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client"
+	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/spf13/cobra"
 )
 
@@ -41,27 +40,26 @@ func NewDeployCommand() *cobra.Command {
 		Long: `Deploy or upgrade Caddy reverse proxy across all machines in the cluster.
 A rolling update is performed when updating existing containers to minimise disruption.
 
-By default, this deploys the latest version of the Uncloud Caddy image with a global config that enables cluster
-storage for TLS certificates. See https://github.com/unlabs-dev/caddy-uncloud for more details.
+By default, each machine uses stock Caddy and keeps its certificates under caddy/caddy in its own daemon data directory.
+Each host issues and renews independently. Check issuer limits before adding hosts.
+This command cannot migrate 'storage uncloud'.
 
 Values set with --image, --caddyfile, and --machine are kept for later deployments. Pass an empty value to reset
 a flag to its default.
 
 If this command didn't deploy the current caddy service, for example, it was deployed with 'uc deploy'
-from a Compose file or an older version of uc, the deployment replaces its configuration.
-
-Requires Uncloud daemon ` + client.MinCaddyDaemonVersion + ` or newer on all machines.`,
-		Example: `  # Deploy Caddy or upgrade it to the latest version of the Uncloud Caddy image.
+from a Compose file or an older version of uc, the deployment replaces its configuration.`,
+		Example: `  # Deploy Caddy or upgrade it to the default Caddy image.
   uc caddy deploy
 
   # Deploy a custom image and keep it for later deployments.
-  uc caddy deploy --image ghcr.io/unlabs-dev/caddy-uncloud:0.1.3
+  uc caddy deploy --image caddy:2-alpine
 
-  # Go back to the latest version of the Uncloud Caddy image.
+  # Go back to the default Caddy image.
   uc caddy deploy --image ""
 
   # Deploy a custom image build and a custom global Caddy config and keep both for later deployments.
-  uc caddy deploy --image myorg/caddy-uncloud:latest --caddyfile global.Caddyfile
+  uc caddy deploy --image myorg/caddy:latest --caddyfile global.Caddyfile
 
   # Go back to the default global Caddy config but keep the custom image.
   uc caddy deploy --caddyfile ""
@@ -84,12 +82,12 @@ Requires Uncloud daemon ` + client.MinCaddyDaemonVersion + ` or newer on all mac
 
 	cmd.Flags().StringVar(&opts.caddyfile, "caddyfile", "",
 		"Path to a custom global Caddy config (Caddyfile) that will be prepended to the auto-generated Caddy config.\n"+
-			"An empty value resets it to the default config that enables cluster storage.\n"+
+			"An empty value resets it to local certificate storage.\n"+
 			"(default is the current custom config or the default config)")
 	cmd.Flags().StringVar(&opts.image, "image", "",
-		"Caddy Docker image to deploy. It must include the Uncloud storage module if the Caddy config uses it.\n"+
-			"An empty value resets it to the latest version of the Uncloud Caddy image.\n"+
-			"(default is the current custom image or "+client.CaddyImage+":LATEST_VERSION)")
+		"Caddy Docker image to deploy. It must include curl and start Caddy with /etc/caddy/Caddyfile.\n"+
+			"An empty value resets it to the default Caddy image.\n"+
+			"(default is the current custom image or "+client.CaddyImage+")")
 	cmd.Flags().StringSliceVarP(&opts.machines, "machine", "m", nil,
 		"Machine names or IDs to deploy to. Can be specified multiple times or as a comma-separated list.\n"+
 			"An empty value resets it to all machines.\n"+
@@ -115,10 +113,6 @@ func runDeploy(ctx context.Context, uncli *cli.CLI, opts deployOptions) error {
 		return fmt.Errorf("connect to cluster: %w", err)
 	}
 	defer clusterClient.Close()
-
-	if err = clusterClient.Caddy.CheckDaemonVersions(ctx); err != nil {
-		return err
-	}
 
 	svc, err := clusterClient.InspectService(ctx, client.CaddyServiceName)
 	if err != nil {
@@ -161,25 +155,22 @@ func runDeploy(ctx context.Context, uncli *cli.CLI, opts deployOptions) error {
 	fmt.Println()
 	fmt.Println("Preparing a deployment plan...")
 
-	d, err := clusterClient.Caddy.NewDeployment(ctx, deployOpts)
+	target, err := deployOpts.ServiceSpec()
 	if err != nil {
 		return fmt.Errorf("create caddy deployment: %w", err)
 	}
-	target := d.Spec
 
-	// The Uncloud Caddy image resolves to the latest version allowed by this CLI, which is older than the running image
-	// if a newer CLI deployed it. Continuing would downgrade the image and replace its default config.
 	if deployOpts.Image == "" && client.IsNewerCaddyImage(current.Container.Image, target.Container.Image) {
-		return fmt.Errorf("caddy service runs image '%s' which is newer than the latest version '%s' supported by "+
+		return fmt.Errorf("caddy service runs image '%s' which is newer than the default version '%s' pinned by "+
 			"this uc version: upgrade uc or specify the image with --image",
 			current.Container.Image, target.Container.Image)
 	}
 
-	imageNote := " (latest)"
+	imageNote := " (default)"
 	if deployOpts.Image != "" {
 		imageNote = " (custom)"
 		if !opts.imageChanged {
-			imageNote = " (custom, use --image \"\" for the latest version)"
+			imageNote = " (custom, use --image \"\" for the default image)"
 		}
 	}
 	fmt.Println(tui.Faint.Render("target image: ") + tui.FormatImage(target.Container.Image, tui.Green) +
@@ -194,7 +185,7 @@ func runDeploy(ctx context.Context, uncli *cli.CLI, opts deployOptions) error {
 		}
 	}
 
-	plan, err := d.Plan(ctx)
+	plan, err := deploy.PlanService(ctx, clusterClient, target, deploy.Options{})
 	if err != nil {
 		return fmt.Errorf("plan caddy deployment: %w", err)
 	}
@@ -261,11 +252,11 @@ func runDeploy(ctx context.Context, uncli *cli.CLI, opts deployOptions) error {
 		}
 
 		err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
-			if _, err = d.Run(ctx); err != nil {
+			if err := plan.Execute(ctx, clusterClient); err != nil {
 				return fmt.Errorf("deploy caddy: %w", err)
 			}
 			return nil
-		}, uncli.ProgressOut(), fmt.Sprintf("Deploying service %s (%s mode)", d.Spec.Name, d.Spec.Mode))
+		}, uncli.ProgressOut(), fmt.Sprintf("Deploying service %s (%s mode)", plan.Spec.Name, plan.Spec.Mode))
 		if err != nil {
 			if ctx.Err() != nil {
 				fmt.Println()
@@ -323,42 +314,27 @@ func deploymentWarnings(current, target api.ServiceSpec, opts deployOptions) []s
 			"If you manage it with a Compose file, cancel and deploy with 'uc deploy' instead.")
 	}
 
-	currentStorage := client.CaddyStorageModule(current.CaddyConfig())
-	targetStorage := client.CaddyStorageModule(target.CaddyConfig())
+	currentStorage := caddyStorageName(current.CaddyConfig())
+	targetStorage := caddyStorageName(target.CaddyConfig())
 	if exists && currentStorage != targetStorage {
 		warning := fmt.Sprintf("Caddy certificate storage changes from %s to %s.\n"+
 			"Caddy doesn't automatically migrate certificates, so all of them will be reissued and HTTPS may fail "+
-			"for those domains until that finishes.\n"+
-			"To migrate them first, see %s/concepts/ingress/cluster-storage-for-caddy",
-			caddyStorageName(currentStorage), caddyStorageName(targetStorage), version.DocsURL)
+			"for those domains until that finishes.", currentStorage, targetStorage)
 		if !opts.caddyfileChanged {
 			warning += "\nTo keep the current storage, specify a custom Caddyfile that uses it with --caddyfile."
 		}
 		warnings = append(warnings, warning)
 	}
 
-	imageOrConfigChanged := current.Container.Image != target.Container.Image ||
-		current.CaddyConfig() != target.CaddyConfig()
-	if targetStorage == client.CaddyStorageUncloud && imageOrConfigChanged &&
-		!client.IsDefaultCaddyImage(target.Container.Image) {
-		warnings = append(warnings, fmt.Sprintf("Image '%s' must include the Uncloud storage module to use "+
-			"'storage uncloud'. Otherwise, Caddy won't start or apply the new config.\n"+
-			"Check 'uc caddy config' after the deployment for errors.", target.Container.Image))
-	}
-
 	return warnings
 }
 
-// caddyStorageName returns a user-friendly name of the Caddy storage module.
-func caddyStorageName(module string) string {
-	switch module {
-	case client.CaddyStorageFileSystem:
+func caddyStorageName(config string) string {
+	module := api.CaddyStorageModule(config)
+	if module == "file_system" {
 		return "local"
-	case client.CaddyStorageUncloud:
-		return "cluster"
-	default:
-		return "'" + module + "'"
 	}
+	return "'" + module + "'"
 }
 
 // printCaddyConfig prints the title and the indented config or "none" if it's empty.
@@ -389,7 +365,7 @@ func UpdateDomainRecords(ctx context.Context, clusterClient *client.Client, prog
 	fmt.Println("Updating cluster domain records in Uncloud DNS to point to machines running caddy service...")
 	// TODO: split the method into two: one to get the records and one to update them to ask for update confirmation.
 
-	var records []*pb.DNSRecord
+	var records []api.DNSRecord
 	err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
 		var err error
 		records, err = clusterClient.CreateIngressRecords(ctx, client.CaddyServiceName)
@@ -418,7 +394,7 @@ func UpdateDomainRecords(ctx context.Context, clusterClient *client.Client, prog
 	fmt.Println()
 	fmt.Println("DNS records updated to use only the internet-reachable machines running caddy service:")
 	for _, r := range records {
-		fmt.Printf("  %s  %s → %s\n", r.Name, r.Type, strings.Join(r.Values, ", "))
+		fmt.Printf("  %s  %s → %s\n", r.FQDN, r.Type, strings.Join(r.Values, ", "))
 	}
 
 	return nil
