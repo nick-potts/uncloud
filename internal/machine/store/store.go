@@ -1,338 +1,275 @@
+// Package store projects Waypost's signed membership and machine observations
+// into the current local view consumed by DNS, ingress and the CLI.
 package store
 
 import (
+	"bytes"
+	"cmp"
 	"context"
-	_ "embed"
+	"encoding/base64"
 	"errors"
 	"fmt"
-	"log/slog"
+	"slices"
+	"sync"
 
-	"github.com/google/uuid"
+	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/api/pb"
-	"github.com/psviderski/uncloud/internal/corrosion"
 	"github.com/psviderski/uncloud/pkg/api"
-	"google.golang.org/protobuf/encoding/protojson"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
 )
 
-var (
-	//go:embed schema.sql
-	Schema string
+const profile = "profile"
 
-	ErrKeyNotFound     = errors.New("key not found")
-	ErrMachineNotFound = errors.New("machine not found")
-)
-
-// Store is a cluster store backed by a distributed Corrosion database.
+// The operator assigns network identities. Only the owner supplies runtime
+// information. A disconnected machine retains its assignment and last observation.
 type Store struct {
-	// Hub stores the connection of the cluster to Uncloud Hub.
-	Hub *Hub
+	node     *waypost.Node
+	local    string
+	revision uint64
 
-	corro      *corrosion.APIClient
-	corroAdmin *corrosion.AdminClient
+	mu                    sync.Mutex
+	assigned              map[string]*pb.MachineInfo
+	profiles, inventories collection
+
+	inventory   []api.Replica
+	invalidated <-chan struct{}
 }
 
-func New(corro *corrosion.APIClient, corroAdmin *corrosion.AdminClient) *Store {
-	s := &Store{corro: corro, corroAdmin: corroAdmin}
-
-	hubKeyspace, err := s.Keyspace(hubNamespace)
-	if err != nil {
-		// The namespace is a constant, so it can only be invalid because of a programming error.
-		panic(err)
-	}
-	s.Hub = &Hub{ks: hubKeyspace}
-
-	return s
+type collection struct {
+	values  map[string][]byte
+	changed chan struct{}
 }
 
-// Get retrieves an unnamespaced legacy value.
-//
-// Deprecated: Existing callers may continue to use Get for legacy records. New
-// code should use [Store.Keyspace].
-func (s *Store) Get(ctx context.Context, key string, value any) error {
-	rows, err := s.corro.QueryContext(ctx, "SELECT value FROM cluster WHERE key = ?", key)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err = rows.Err(); err != nil {
-			return err
-		}
-		return ErrKeyNotFound
-	}
-	if err = rows.Scan(value); err != nil {
-		return err
-	}
-	return nil
+func (c *collection) notify() {
+	close(c.changed)
+	c.changed = make(chan struct{})
 }
 
-// Put stores an unnamespaced legacy value.
-//
-// Deprecated: Existing callers may continue to use Put for legacy records. New
-// code should use [Store.Keyspace].
-func (s *Store) Put(ctx context.Context, key string, value any) error {
-	_, err := s.corro.ExecContext(ctx,
-		"INSERT OR REPLACE INTO cluster (key, value, updated_at) VALUES (?, ?, datetime('now', 'subsec'))",
-		key, value)
-	return err
+func New() *Store {
+	return &Store{profiles: collection{make(map[string][]byte), make(chan struct{})},
+		inventories: collection{make(map[string][]byte), make(chan struct{})}}
 }
 
-// Delete deletes an unnamespaced legacy value.
-//
-// Deprecated: Existing callers may continue to use Delete for legacy records.
-// New code should use [Store.Keyspace].
-func (s *Store) Delete(ctx context.Context, key string) error {
-	_, err := s.corro.ExecContext(ctx, "DELETE FROM cluster WHERE key = ?", key)
-	return err
-}
-
-// Version returns the replication progress observed by this store.
-// Each entry maps a Corrosion actor UUID to its highest processed database version. Corrosion also counts versions
-// whose changes were superseded and skipped. Versions at or below a reported version may still be missing or pending
-// locally.
-//
-// You can use [Store.WaitForVersion] to wait for replication through these versions, subject to the data-availability
-// limitations documented there.
-//
-// Capturing a vector does not wait for replication or prevent further writes.
-func (s *Store) Version(ctx context.Context) (api.StoreVersion, error) {
-	rows, err := s.corro.QueryContext(ctx, "SELECT site_id, db_version FROM crsql_db_versions")
-	if err != nil {
-		return nil, fmt.Errorf("query crsql_db_versions: %w", err)
-	}
-	defer rows.Close()
-
-	versions := make(api.StoreVersion)
-	for rows.Next() {
-		var (
-			siteID  []byte
-			version uint64
-		)
-		if err = rows.Scan(&siteID, &version); err != nil {
-			return nil, fmt.Errorf("scan actor version: %w", err)
-		}
-		actor, err := uuid.FromBytes(siteID)
-		if err != nil {
-			return nil, fmt.Errorf("parse site_id as UUID: %w", err)
-		}
-		versions[actor.String()] = version
-	}
-	return versions, nil
-}
-
-func (s *Store) CreateMachine(ctx context.Context, m *pb.MachineInfo) error {
-	mJSON, err := protojson.Marshal(m)
-	if err != nil {
-		return fmt.Errorf("marshal machine info: %w", err)
-	}
-	_, err = s.corro.ExecContext(ctx,
-		"INSERT INTO machines (id, info, created_at, updated_at) VALUES (?, ?, datetime('now'), datetime('now'))",
-		m.Id, string(mJSON))
-	if err != nil {
-		return fmt.Errorf("insert query: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) GetMachine(ctx context.Context, machineID string) (*pb.MachineInfo, error) {
-	if machineID == "" {
-		return nil, fmt.Errorf("machine ID cannot be empty")
-	}
-
-	rows, err := s.corro.QueryContext(ctx, "SELECT info FROM machines WHERE id = ?", machineID)
-	if err != nil {
-		return nil, fmt.Errorf("query machine: %w", err)
-	}
-	defer rows.Close()
-
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("query error: %w", err)
-		}
-		return nil, fmt.Errorf("%w: %s", ErrMachineNotFound, machineID)
-	}
-
-	var mJSON string
-	if err = rows.Scan(&mJSON); err != nil {
-		return nil, fmt.Errorf("scan machine info: %w", err)
-	}
-
-	if mJSON == "" {
-		return nil, fmt.Errorf("machine info is empty for id %s", machineID)
-	}
-
-	protojsonParser := protojson.UnmarshalOptions{DiscardUnknown: true}
-	var m pb.MachineInfo
-	if err = protojsonParser.Unmarshal([]byte(mJSON), &m); err != nil {
-		return nil, fmt.Errorf("unmarshal machine info for id %s: %w", machineID, err)
-	}
-
-	// Validate the unmarshaled data. just in case
-	if m.Id != machineID {
-		return nil, fmt.Errorf("machine ID mismatch: expected %s, got %s", machineID, m.Id)
-	}
-
-	if m.Network != nil {
-		if err = m.Network.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid network configuration for machine %s: %w", m.Id, err)
-		}
-	}
-
-	return &m, nil
-}
-
-func (s *Store) ListMachines(ctx context.Context) ([]*pb.MachineInfo, error) {
-	rows, err := s.corro.QueryContext(ctx, "SELECT id, info FROM machines ORDER BY name")
+// Attach returns this machine's assignment from the verified invitation.
+func (s *Store) Attach(ctx context.Context, node *waypost.Node) (*pb.MachineInfo, error) {
+	owner, err := node.Identity(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	s.node, s.local = node, owner
+	if err := s.directory(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetMachine(ctx, owner)
+}
 
-	var machines []*pb.MachineInfo
-	skipped := 0
+func (s *Store) directory(ctx context.Context) error {
+	entries, rev, err := s.node.Assignments(ctx, s.revision)
+	if err != nil {
+		return err
+	}
+	assigned, err := DecodeAssignments(entries)
+	if err != nil {
+		return err
+	}
+	var saved map[string][]byte
+	if s.revision == 0 {
+		c, err := s.node.Snapshot(ctx, s.local, containers)
+		if err != nil {
+			return err
+		}
+		if c != nil {
+			data, err := base64.StdEncoding.DecodeString(c.Value)
+			if err != nil {
+				return err
+			}
+			saved = map[string][]byte{s.local: data}
+		}
+	}
+	s.revision = rev
+	s.Restore(assigned, saved)
+	return nil
+}
 
-	for rows.Next() {
-		var id, mJSON string
-		if err = rows.Scan(&id, &mJSON); err != nil {
+// DecodeAssignments reads the same public records for a visiting CLI and a resident machine.
+func DecodeAssignments(entries map[string]string) (map[string]*pb.MachineInfo, error) {
+	assigned := make(map[string]*pb.MachineInfo, len(entries))
+	for id, entry := range entries {
+		data, err := base64.StdEncoding.DecodeString(entry)
+		if err != nil {
 			return nil, err
 		}
-
-		// Skip machines with empty JSON data. This can happen during partial replication
-		// when cr-sqlite has created the row but the info column hasn't been synced yet.
-		if mJSON == "" || mJSON == "{}" {
-			slog.Debug("Skipping machine with empty data in the store (partial replication?).", "id", id)
-			skipped++
-			continue
+		m := new(pb.MachineInfo)
+		if err = proto.Unmarshal(data, m); err != nil {
+			return nil, err
 		}
-
-		protojsonParser := protojson.UnmarshalOptions{DiscardUnknown: true}
-		var m pb.MachineInfo
-		if err = protojsonParser.Unmarshal([]byte(mJSON), &m); err != nil {
-			return nil, fmt.Errorf("unmarshal machine info: %w", err)
+		if m.Id != id || m.GetNetwork().GetSubnet() == nil || m.Network.ManagementIp == nil || m.Network.Validate() != nil {
+			return nil, fmt.Errorf("invalid network assignment for %s", id)
 		}
-
-		if err = m.Network.Validate(); err != nil {
-			slog.Error("Invalid network configuration for machine in store", "id", m.Id, "err", err)
-			continue
-		}
-		machines = append(machines, &m)
+		assigned[id] = m
 	}
-
-	if skipped > 0 {
-		slog.Warn("Listing machines from the store skipped empty records (possibly due to partial replication).",
-			"skipped", skipped, "valid", len(machines))
-	}
-
-	return machines, nil
+	return assigned, nil
 }
 
-func (s *Store) UpdateMachine(ctx context.Context, m *pb.MachineInfo) error {
-	if m == nil {
-		return fmt.Errorf("machine info cannot be nil")
+// Restore installs the verified directory. An optional initial inventory
+// lets consumers keep the last good view until Docker answers again.
+func (s *Store) Restore(assigned map[string]*pb.MachineInfo, saved map[string][]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.assigned = assigned
+	if saved != nil {
+		s.inventories.values = saved
 	}
-	if m.Id == "" {
-		return fmt.Errorf("machine ID cannot be empty")
-	}
-
-	mJSON, err := protojson.Marshal(m)
-	if err != nil {
-		return fmt.Errorf("marshal machine info: %w", err)
-	}
-
-	result, err := s.corro.ExecContext(ctx,
-		"UPDATE machines SET info = ?, updated_at = datetime('now') WHERE id = ?",
-		string(mJSON), m.Id)
-	if err != nil {
-		return fmt.Errorf("update machine: %w", err)
-	}
-
-	// Check if machine exists
-	if result.RowsAffected == 0 {
-		return fmt.Errorf("%w: %s", ErrMachineNotFound, m.Id)
-	}
-
-	return nil
+	s.profiles.notify()
+	s.inventories.notify()
 }
 
-func (s *Store) DeleteMachine(ctx context.Context, id string) error {
-	result, err := s.corro.ExecContext(ctx, "DELETE FROM machines WHERE id = ?", id)
-	if err != nil {
-		return fmt.Errorf("delete machine: %w", err)
-	}
-	// Check if machine was deleted.
-	if result.RowsAffected == 0 {
-		return fmt.Errorf("%w: %s", ErrMachineNotFound, id)
-	}
-
-	return nil
-}
-
-// SubscribeMachines returns a list of machines and a channel that signals changes to the list. The channel doesn't
-// receive any values, it just signals when a machine has been added, updated, or deleted in the database.
-// The channel is closed when the machines are no longer subscribable: either the provided context is cancelled or
-// the underlying subscription fails.
-func (s *Store) SubscribeMachines(ctx context.Context) ([]*pb.MachineInfo, <-chan struct{}, error) {
-	sub, err := s.corro.SubscribeContext(ctx, "SELECT id, info FROM machines ORDER BY name", nil, false)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	rows := sub.Rows()
-	var machines []*pb.MachineInfo
-	skipped := 0
-
-	for rows.Next() {
-		var id, mJSON string
-		if err = rows.Scan(&id, &mJSON); err != nil {
-			return nil, nil, err
-		}
-
-		// Skip machines with empty JSON data. This can happen during partial replication
-		// when cr-sqlite has created the row but the info column hasn't been synced yet.
-		if mJSON == "" || mJSON == "{}" {
-			slog.Debug("Skipping machine with empty data in the store (partial replication?).", "id", id)
-			skipped++
-			continue
-		}
-
-		var m pb.MachineInfo
-		protojsonParser := protojson.UnmarshalOptions{DiscardUnknown: true}
-		if err = protojsonParser.Unmarshal([]byte(mJSON), &m); err != nil {
-			return nil, nil, fmt.Errorf("unmarshal machine info: %w", err)
-		}
-		machines = append(machines, &m)
-	}
-
-	if skipped > 0 {
-		slog.Warn("Machine subscription skipped empty records in the store (possibly due to partial replication).",
-			"skipped", skipped, "valid", len(machines))
-	}
-
-	events, err := sub.Changes()
-	if err != nil {
-		return nil, nil, fmt.Errorf("get subscription changes: %w", err)
-	}
-
-	changes := make(chan struct{})
-	go func() {
-		defer close(changes)
+// Follow reconnects through the resident endpoint. Changes can arrive before
+// membership. Readers only see observations of currently assigned machines.
+func (s *Store) Follow(ctx context.Context) error {
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
 		for {
-			select {
-			case <-ctx.Done():
-				return
-			case _, ok := <-events:
-				if !ok {
-					// events channel has been closed.
-					if sub.Err() != nil {
-						slog.Error("Machines subscription failed.", "id", sub.ID(), "err", sub.Err())
-					}
-					return
-				}
-				// Just signal that there is a change in the machines list.
-				changes <- struct{}{}
+			if err := s.directory(ctx); err != nil {
+				return err
 			}
 		}
-	}()
+	})
+	for name, c := range map[string]*collection{profile: &s.profiles, containers: &s.inventories} {
+		group.Go(func() error {
+			known := map[string]uint64{}
+			for {
+				owners, updates, err := s.node.Changes(ctx, name, known)
+				if err != nil {
+					return err
+				}
+				next := make(map[string]uint64, len(owners))
+				for _, id := range owners {
+					next[id] = known[id]
+					delete(known, id)
+				}
+				s.mu.Lock()
+				for id := range known {
+					delete(c.values, id)
+				}
+				for _, change := range updates {
+					data, err := base64.StdEncoding.DecodeString(change.Value)
+					if err != nil {
+						s.mu.Unlock()
+						return err
+					}
+					c.values[change.Owner] = data
+					next[change.Owner] = change.Version
+				}
+				c.notify()
+				s.mu.Unlock()
+				known = next
+			}
+		})
+	}
+	if err := group.Wait(); !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
 
-	return machines, changes, nil
+func (s *Store) publish(ctx context.Context, c *collection, name string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.node == nil || s.assigned[s.local] == nil {
+		return errors.New("machine is not enrolled")
+	}
+	if bytes.Equal(c.values[s.local], data) {
+		return nil
+	}
+	if _, err := s.node.Publish(ctx, name, base64.StdEncoding.EncodeToString(data)); err != nil {
+		return err
+	}
+	c.values[s.local] = data
+	c.notify()
+	return nil
+}
+
+func (s *Store) PublishMachine(ctx context.Context, info *pb.MachineInfo) error {
+	if info.GetId() != s.local {
+		return errors.New("cannot publish another machine's profile")
+	}
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(info)
+	if err != nil {
+		return err
+	}
+	return s.publish(ctx, &s.profiles, profile, data)
+}
+
+func (s *Store) machine(id string) (*pb.MachineInfo, error) {
+	assignment := s.assigned[id]
+	if assignment == nil {
+		return nil, fmt.Errorf("machine %q is not in the directory", id)
+	}
+	data := s.profiles.values[id]
+	if data == nil {
+		return proto.CloneOf(assignment), nil
+	}
+	m := new(pb.MachineInfo)
+	if err := proto.Unmarshal(data, m); err != nil {
+		return nil, err
+	}
+	// Subnets, management addresses and peer keys never come from the publisher.
+	m.Id = id
+	endpoints := m.GetNetwork().GetEndpoints()
+	m.Network = proto.CloneOf(assignment.Network)
+	if len(endpoints) > 0 {
+		m.Network.Endpoints = endpoints
+	}
+	return m, nil
+}
+
+func (s *Store) Machines() ([]*pb.MachineInfo, <-chan struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	machines := make([]*pb.MachineInfo, 0, len(s.assigned))
+	for id := range s.assigned {
+		m, err := s.machine(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		machines = append(machines, m)
+	}
+	slices.SortFunc(machines, func(a, b *pb.MachineInfo) int { return cmp.Compare(a.Name, b.Name) })
+	return machines, s.profiles.changed, nil
+}
+
+// Members adds a live presence hint for the caller. A path change cannot
+// change either the directory or the facts consumed by DNS and ingress.
+func (s *Store) Members(ctx context.Context) ([]*pb.MachineMember, error) {
+	machines, _, err := s.Machines()
+	if err != nil {
+		return nil, err
+	}
+	peers, err := s.node.Peers(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	online := map[string]bool{s.local: true}
+	for _, id := range peers {
+		online[id] = true
+	}
+	members := make([]*pb.MachineMember, len(machines))
+	for i, info := range machines {
+		members[i] = &pb.MachineMember{Machine: info}
+		if online[info.Id] {
+			members[i].State = pb.MachineMember_UP
+		}
+	}
+	return members, nil
+}
+
+func (s *Store) GetMachine(ctx context.Context, id string) (*pb.MachineInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.machine(id)
 }
