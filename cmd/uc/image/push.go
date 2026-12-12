@@ -24,7 +24,8 @@ func NewPushCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "push IMAGE",
 		Short: "Upload a local Docker image to the cluster.",
-		Long: `Upload a local Docker image to the cluster transferring only the missing layers.
+		Long: `Save a local Docker image once. Reuse blobs on each target when Docker supports it.
+If a thin load fails, retry with the full archive.
 The image is uploaded to all cluster machines (default) or the specified machine(s).`,
 		Example: `  # Push image to all machines in the cluster.
   uc image push myapp:latest
@@ -68,16 +69,9 @@ func push(ctx context.Context, uncli *cli.CLI, opts pushOptions) error {
 	defer clusterClient.Close()
 
 	machines := cli.ExpandCommaSeparatedValues(opts.machines)
-	pushOpts := client.PushImageOptions{}
-
-	// Special handling for an explicit "all" keyword to push to all machines.
-	if len(machines) == 1 && machines[0] == "all" {
-		pushOpts.AllMachines = true
-	} else if len(machines) > 0 {
-		pushOpts.Machines = machines
-	} else {
-		// Default is to push to all machines in the cluster.
-		pushOpts.AllMachines = true
+	pushOpts := client.PushImageOptions{
+		Machines:    machines,
+		AllMachines: len(machines) == 0 || len(machines) == 1 && machines[0] == "all",
 	}
 
 	if opts.platform != "" {

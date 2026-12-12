@@ -120,9 +120,9 @@ func (o *removeImageOperation) Execute(ctx context.Context, cli api.ImageClient,
 	results, err := cli.RemoveImage(ctx, o.Image, api.RemoveImageOptions{Machines: []string{o.MachineName}})
 	// A removal may also untag other planned names. Track actual results across all groups, per machine.
 	for _, result := range results {
-		for _, removal := range result.Results {
+		for _, removal := range result.Value {
 			if removal.Untagged != "" {
-				untagged[result.Metadata.MachineName+"\x00"+removal.Untagged] = true
+				untagged[result.Machine.Name+"\x00"+removal.Untagged] = true
 			}
 		}
 	}
@@ -189,14 +189,14 @@ func planImageRemoval(ctx context.Context, cli api.ImageClient, images, machines
 
 	var inventory []*machineImageInventory
 	for _, machineImages := range clusterImages {
-		if err := machineImages.Metadata.Err(); err != nil {
+		if err := machineImages.Err; err != nil {
 			tui.PrintWarning(fmt.Sprintf("failed to list images on machine '%s': %s",
-				machineImages.Metadata.MachineName, err))
+				machineImages.Machine.Name, err))
 			continue
 		}
 		machine := &machineImageInventory{
-			machineName: machineImages.Metadata.MachineName,
-			images:      machineImages.Images,
+			machineName: machineImages.Machine.Name,
+			images:      machineImages.Value.Images,
 		}
 		inventory = append(inventory, machine)
 	}
