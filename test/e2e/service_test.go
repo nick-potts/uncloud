@@ -47,10 +47,9 @@ func TestDeployment(t *testing.T) {
 	// Caddy may restart once while the controller writes its bootstrap file. Use the normal deployment monitor period
 	// instead of the zero-duration override used by most e2e tests.
 	caddyMonitorPeriod := 5 * time.Second
-	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 3}, true)
+	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 3})
 
-	cli, cErr := c.Machines[0].Connect(ctx)
-	require.NoError(t, cErr)
+	cli := visitCluster(t, c)
 
 	t.Run("global auto-generated name", func(t *testing.T) {
 		t.Parallel()
@@ -81,22 +80,16 @@ func TestDeployment(t *testing.T) {
 				MonitorPeriod: &monitorPeriod,
 			},
 		}
-		deployment := cli.NewDeployment(spec, nil)
-
-		err := deployment.Validate(ctx)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := deploy.PlanService(ctx, cli, spec, deploy.Options{})
 		require.NoError(t, err)
 		assert.NotEmpty(t, plan.ServiceID)
 		assert.NotEmpty(t, plan.ServiceName)
-		assert.Len(t, plan.SequenceOperation.Operations, 3) // 3 run
+		assert.Len(t, plan.Operations, 3) // 3 run
 
 		start := time.Now()
-		runPlan, err := deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		duration := time.Since(start)
 		require.NoError(t, err)
-		assert.Equal(t, plan, runPlan)
 
 		name = plan.ServiceName
 		spec.Name = name // update spec to match the service and assert with assertServiceMatchesSpec
@@ -137,14 +130,12 @@ func TestDeployment(t *testing.T) {
 				MonitorPeriod: &monitorPeriod,
 			},
 		}
-		deployment = cli.NewDeployment(specWithPort, nil)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = deploy.PlanService(ctx, cli, specWithPort, deploy.Options{})
 		require.NoError(t, err)
-		assert.Len(t, plan.SequenceOperation.Operations, 3) // 3 replace
+		assert.Len(t, plan.Operations, 3) // 3 replace
 
 		start = time.Now()
-		_, err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		duration = time.Since(start)
 		require.NoError(t, err)
 
@@ -186,13 +177,11 @@ func TestDeployment(t *testing.T) {
 				},
 			},
 		}
-		deployment = cli.NewDeployment(specWithPortAndInit, nil)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = deploy.PlanService(ctx, cli, specWithPortAndInit, deploy.Options{})
 		require.NoError(t, err)
-		assert.Len(t, plan.SequenceOperation.Operations, 3) // 3 replace (stop-first due to port conflicts)
+		assert.Len(t, plan.Operations, 3) // 3 replace (stop-first due to port conflicts)
 
-		_, err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, name)
@@ -209,13 +198,11 @@ func TestDeployment(t *testing.T) {
 		// Deploying the same spec should be a no-op.
 		initialContainers = containers
 
-		deployment = cli.NewDeployment(specWithPortAndInit, nil)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = deploy.PlanService(ctx, cli, specWithPortAndInit, deploy.Options{})
 		require.NoError(t, err)
-		assert.Len(t, plan.SequenceOperation.Operations, 0) // no-op
+		assert.Len(t, plan.Operations, 0) // no-op
 
-		_, err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, name)
@@ -247,9 +234,7 @@ func TestDeployment(t *testing.T) {
 				Machines: []string{c.Machines[0].Name, c.Machines[1].Name},
 			},
 		}
-		deployment := cli.NewDeployment(spec, nil)
-
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -269,9 +254,7 @@ func TestDeployment(t *testing.T) {
 		specWithInit.Container.Init = &init
 		specWithInit.Placement.Machines = []string{c.Machines[0].Name, c.Machines[2].Name}
 
-		deployment = cli.NewDeployment(specWithInit, nil)
-
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, specWithInit)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, name)
@@ -291,8 +274,7 @@ func TestDeployment(t *testing.T) {
 		initialContainers = containers // Reset container tracking.
 		specWithInit.Placement = api.Placement{}
 
-		deployment = cli.NewDeployment(specWithInit, nil)
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, specWithInit)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, name)
@@ -316,26 +298,27 @@ func TestDeployment(t *testing.T) {
 			}
 		})
 
-		deployment, err := cli.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{})
+		caddySpec, err := client.CaddyDeploymentOptions{}.ServiceSpec()
 		require.NoError(t, err)
-		deployment.Spec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
-		image := deployment.Spec.Container.Image
-		assert.Regexp(t, `^ghcr\.io/unlabs-dev/caddy-uncloud:0\.\d+\.\d+$`, image)
+		caddySpec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
+		image := caddySpec.Container.Image
+		assert.Equal(t, client.CaddyImage, image)
 
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, caddySpec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, client.CaddyServiceName)
 		require.NoError(t, err)
 		assert.Len(t, svc.Containers, 3)
-		assertServiceMatchesSpec(t, svc, deployment.Spec)
+		assertServiceMatchesSpec(t, svc, caddySpec)
 		assert.Equal(t, map[string]string{api.LabelCaddyManaged: ""}, svc.Spec().Labels)
 
 		var config api.CaddyConfig
 		require.Eventually(t, func() bool {
 			config, err = cli.Caddy.Config(ctx, client.CaddyConfigOptions{})
-			return err == nil && strings.Contains(config.Caddyfile, "storage uncloud")
-		}, 10*time.Second, 200*time.Millisecond, "expected the Caddyfile to enable cluster storage")
+			return err == nil && strings.Contains(config.Caddyfile, "handle /.uncloud-verify")
+		}, 10*time.Second, 200*time.Millisecond, "expected the generated Caddyfile")
+		assert.NotContains(t, config.Caddyfile, "storage uncloud")
 		assert.Empty(t, config.LastReconciliationError)
 		assert.Contains(t, config.Caddyfile, "# Caddyfile autogenerated by Uncloud")
 		assert.Contains(t, config.Caddyfile, "handle /.uncloud-verify")
@@ -343,10 +326,10 @@ func TestDeployment(t *testing.T) {
 		// Setting the running image as custom only changes the reserved service labels so it must not recreate
 		// the containers.
 		containerIDs := serviceContainerIDs(svc)
-		deployment, err = cli.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{Image: image})
+		caddySpec, err = client.CaddyDeploymentOptions{Image: image}.ServiceSpec()
 		require.NoError(t, err)
 
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, caddySpec)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, client.CaddyServiceName)
@@ -363,11 +346,11 @@ func TestDeployment(t *testing.T) {
 			}
 		})
 
-		deployment, err := cli.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{})
+		caddySpec, err := client.CaddyDeploymentOptions{}.ServiceSpec()
 		require.NoError(t, err)
-		deployment.Spec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
+		caddySpec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
 
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, caddySpec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, client.CaddyServiceName)
@@ -376,7 +359,7 @@ func TestDeployment(t *testing.T) {
 
 		// Remove a container to make its machine look like a new one that doesn't run Caddy yet, as 'uc machine add' sees it.
 		removed := svc.Containers[0]
-		err = cli.RemoveContainer(ctx, svc.ID, removed.Container.ID, container.RemoveOptions{Force: true})
+		err = cli.OnMachine(removed.MachineID, removed.MachineName, svc.Name).RemoveContainer(ctx, removed.Container.ID, container.RemoveOptions{Force: true})
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, client.CaddyServiceName)
@@ -384,7 +367,7 @@ func TestDeployment(t *testing.T) {
 		require.Len(t, svc.Containers, 2)
 		containerIDs := serviceContainerIDs(svc)
 
-		_, err = cli.NewDeployment(svc.Spec(), nil).Run(ctx)
+		err = cli.DeployService(ctx, svc.Spec())
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, client.CaddyServiceName)
@@ -393,7 +376,7 @@ func TestDeployment(t *testing.T) {
 		assert.Len(t, serviceMachines(svc).ToSlice(), 3, "expected 1 container on each machine")
 		assert.True(t, containerIDs.IsSubset(serviceContainerIDs(svc)),
 			"expected other containers to be left unchanged")
-		assertServiceMatchesSpec(t, svc, deployment.Spec)
+		assertServiceMatchesSpec(t, svc, caddySpec)
 		assert.Equal(t, map[string]string{api.LabelCaddyManaged: ""}, svc.Spec().Labels)
 	})
 
@@ -406,41 +389,41 @@ func TestDeployment(t *testing.T) {
 		})
 
 		// Deploy to machine #0.
-		deployment, err := cli.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{
+		caddySpec, err := client.CaddyDeploymentOptions{
 			Placement: api.Placement{Machines: []string{c.Machines[0].Name}},
-		})
+		}.ServiceSpec()
 		require.NoError(t, err)
-		deployment.Spec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
-		image := deployment.Spec.Container.Image
+		caddySpec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
+		image := caddySpec.Container.Image
 
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, caddySpec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, client.CaddyServiceName)
 		require.NoError(t, err)
 		assert.Len(t, svc.Containers, 1)
-		assertServiceMatchesSpec(t, svc, deployment.Spec)
+		assertServiceMatchesSpec(t, svc, caddySpec)
 
 		assert.Equal(t, c.Machines[0].ID, svc.Containers[0].MachineID)
 		// initialContainerID := svc.Containers[0].Container.ID
 
 		// Deploying the current spec keeps the placement so it must not add containers on other machines.
-		plan, err := cli.NewDeployment(svc.Spec(), nil).Plan(ctx)
+		plan, err := deploy.PlanService(ctx, cli, svc.Spec(), deploy.Options{})
 		require.NoError(t, err)
 		assert.Empty(t, plan.Operations)
 
 		// Deploy to all machines without a placement constraint.
-		deployment, err = cli.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{Image: image})
+		caddySpec, err = client.CaddyDeploymentOptions{Image: image}.ServiceSpec()
 		require.NoError(t, err)
-		deployment.Spec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
+		caddySpec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
 
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, caddySpec)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, client.CaddyServiceName)
 		require.NoError(t, err)
 		assert.Len(t, svc.Containers, 3)
-		assertServiceMatchesSpec(t, svc, deployment.Spec)
+		assertServiceMatchesSpec(t, svc, caddySpec)
 
 		// Initial container on machine #0 should be left unchanged.
 		machines := serviceMachines(svc)
@@ -487,8 +470,7 @@ func TestDeployment(t *testing.T) {
 			},
 		}
 
-		deployment := cli.NewDeployment(spec, nil)
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -511,16 +493,16 @@ func TestDeployment(t *testing.T) {
 myapp.example.com {
 	reverse_proxy 1.2.3.4:8000
 }`
-		caddyDeployment, err := cli.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{Config: &caddyCaddyfile})
+		caddySpec, err := client.CaddyDeploymentOptions{Config: &caddyCaddyfile}.ServiceSpec()
 		require.NoError(t, err)
-		caddyDeployment.Spec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
+		caddySpec.UpdateConfig.MonitorPeriod = &caddyMonitorPeriod
 
-		_, err = caddyDeployment.Run(ctx)
+		err = cli.DeployService(ctx, caddySpec)
 		require.NoError(t, err)
 
 		caddySvc, err := cli.InspectService(ctx, client.CaddyServiceName)
 		require.NoError(t, err)
-		assertServiceMatchesSpec(t, caddySvc, caddyDeployment.Spec)
+		assertServiceMatchesSpec(t, caddySvc, caddySpec)
 
 		// Wait for the Caddyfile to be regenerated with both custom configs.
 		var config api.CaddyConfig
@@ -578,8 +560,7 @@ myapp.example.com {
 			},
 		}
 
-		invalidDeployment := cli.NewDeployment(invalidSpec, nil)
-		_, err = invalidDeployment.Run(ctx)
+		err = cli.DeployService(ctx, invalidSpec)
 		require.NoError(t, err)
 
 		invalidSvc, err := cli.InspectService(ctx, invalidServiceName)
@@ -625,22 +606,16 @@ myapp.example.com {
 				MonitorPeriod: &monitorPeriod,
 			},
 		}
-		deployment := cli.NewDeployment(spec, nil)
-
-		err := deployment.Validate(ctx)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := deploy.PlanService(ctx, cli, spec, deploy.Options{})
 		require.NoError(t, err)
 		assert.NotEmpty(t, plan.ServiceID)
 		assert.Equal(t, name, plan.ServiceName)
-		assert.Len(t, plan.SequenceOperation.Operations, 2) // 2 run operations for 2 replicas
+		assert.Len(t, plan.Operations, 2) // 2 run operations for 2 replicas
 
 		start := time.Now()
-		runPlan, err := deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		duration := time.Since(start)
 		require.NoError(t, err)
-		assert.Equal(t, plan, runPlan)
 
 		// Verify service was created with correct settings.
 		svc, err := cli.InspectService(ctx, name)
@@ -663,14 +638,12 @@ myapp.example.com {
 		init := true
 		updatedSpec := spec
 		updatedSpec.Container.Init = &init
-		deployment = cli.NewDeployment(updatedSpec, nil)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = deploy.PlanService(ctx, cli, updatedSpec, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Operations, 2, "Expected 2 replace operations")
 
 		start = time.Now()
-		_, err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		duration = time.Since(start)
 		require.NoError(t, err)
 
@@ -699,13 +672,11 @@ myapp.example.com {
 
 		threeReplicaSpec := updatedSpec
 		threeReplicaSpec.Replicas = 3
-		deployment = cli.NewDeployment(threeReplicaSpec, nil)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = deploy.PlanService(ctx, cli, threeReplicaSpec, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Operations, 1, "Expected 1 run operation")
 
-		_, err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, name)
@@ -724,13 +695,11 @@ myapp.example.com {
 		fourReplicaSpec := updatedSpec
 		fourReplicaSpec.Container.Command = []string{"updated"}
 		fourReplicaSpec.Replicas = 5
-		deployment = cli.NewDeployment(fourReplicaSpec, nil)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = deploy.PlanService(ctx, cli, fourReplicaSpec, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Operations, 5, "Expected 3 replace + 2 run operations")
 
-		_, err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, name)
@@ -752,13 +721,11 @@ myapp.example.com {
 		// 5. Redeploy the exact same spec and verify it's a noop.
 		initialContainers = containers // Reset container tracking.
 
-		deployment = cli.NewDeployment(fourReplicaSpec, nil)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = deploy.PlanService(ctx, cli, fourReplicaSpec, deploy.Options{})
 		require.NoError(t, err)
 		assert.Empty(t, plan.Operations, "Redeploying the same spec should be a no-op")
 
-		_, err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err = cli.InspectService(ctx, name)
@@ -792,9 +759,7 @@ myapp.example.com {
 			Replicas: 2,
 		}
 
-		deployment := cli.NewDeployment(spec, nil)
-
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		// Verify service has 2 containers on machines 0 and 1.
@@ -810,9 +775,7 @@ myapp.example.com {
 		spec.Placement = api.Placement{
 			Machines: []string{c.Machines[2].Name},
 		}
-		deployment = cli.NewDeployment(spec, nil)
-
-		_, err = deployment.Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		// Verify service now has containers only on machine 2.
@@ -849,8 +812,7 @@ myapp.example.com {
 			},
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err := d.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.Error(t, err, "Deployment should fail when volume doesn't exist")
 		require.Contains(t, err.Error(), "no machines available")
 		// TODO: implement and check for more details about the failed constraints.
@@ -892,8 +854,7 @@ myapp.example.com {
 			Replicas: 3,
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err = d.Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -953,8 +914,7 @@ myapp.example.com {
 			Replicas: 3,
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err = d.Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -1035,8 +995,7 @@ myapp.example.com {
 			Replicas: 3,
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err = d.Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -1104,8 +1063,7 @@ myapp.example.com {
 			},
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err = d.Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.Error(t, err, "Deployment should fail when all required volumes don't exist on any machine")
 		require.Contains(t, err.Error(), "no machines available")
 	})
@@ -1174,8 +1132,7 @@ myapp.example.com {
 			Replicas: 3, // Request more replicas than machines with both volumes.
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err := d.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -1212,8 +1169,7 @@ myapp.example.com {
 			},
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err := d.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.Error(t, err, "Global deployment should fail when required volume doesn't exist")
 		require.Contains(t, err.Error(), "no machines available")
 	})
@@ -1259,8 +1215,7 @@ myapp.example.com {
 			},
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err = d.Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -1316,8 +1271,7 @@ myapp.example.com {
 			},
 		}
 
-		d := deploy.NewDeployment(cli, spec, nil)
-		_, err = d.Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -1354,8 +1308,7 @@ myapp.example.com {
 			Replicas: 2,
 		}
 
-		deployment := cli.NewDeployment(spec, nil)
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -1371,14 +1324,14 @@ myapp.example.com {
 		require.Len(t, machineImages, len(c.Machines))
 
 		for _, mi := range machineImages {
-			require.NoError(t, mi.Metadata.Err())
-			if !machinesWithContainers.Contains(mi.Metadata.MachineId) {
-				assert.Empty(t, mi.Images)
+			require.NoError(t, mi.Err)
+			if !machinesWithContainers.Contains(mi.Machine.Id) {
+				assert.Empty(t, mi.Value.Images)
 				continue
 			}
 
-			require.Len(t, mi.Images, 1)
-			assert.Contains(t, mi.Images[0].RepoTags, uniqueImage)
+			require.Len(t, mi.Value.Images, 1)
+			assert.Contains(t, mi.Value.Images[0].RepoTags, uniqueImage)
 		}
 
 		// The used tag must remain on both machines while their service containers exist.
@@ -1387,7 +1340,7 @@ myapp.example.com {
 		assert.ErrorContains(t, err, "used by container")
 		require.Len(t, results, 2)
 		for _, result := range results {
-			assert.Equal(t, codes.FailedPrecondition, status.Code(result.Metadata.Err()))
+			assert.Equal(t, codes.FailedPrecondition, status.Code(result.Err))
 		}
 
 		require.NoError(t, cli.RemoveService(ctx, serviceName))
@@ -1397,28 +1350,28 @@ myapp.example.com {
 		require.NoError(t, err)
 		require.Len(t, results, len(c.Machines))
 		for _, result := range results {
-			if !machinesWithContainers.Contains(result.Metadata.MachineId) {
-				assert.Equal(t, codes.NotFound, status.Code(result.Metadata.Err()))
+			if !machinesWithContainers.Contains(result.Machine.Id) {
+				assert.Equal(t, codes.NotFound, status.Code(result.Err))
 				continue
 			}
-			require.NoError(t, result.Metadata.Err())
-			assert.Contains(t, result.Results, image.DeleteResponse{Untagged: uniqueImage})
+			require.NoError(t, result.Err)
+			assert.Contains(t, result.Value, image.DeleteResponse{Untagged: uniqueImage})
 		}
 
 		results, err = cli.RemoveImage(ctx, uniqueImage, api.RemoveImageOptions{})
 		require.ErrorIs(t, err, api.ErrNotFound)
 		require.Len(t, results, len(c.Machines))
 		for _, result := range results {
-			assert.Equal(t, codes.NotFound, status.Code(result.Metadata.Err()))
-			assert.Empty(t, result.Results)
+			assert.Equal(t, codes.NotFound, status.Code(result.Err))
+			assert.Empty(t, result.Value)
 		}
 
 		machineImages, err = cli.ListImages(ctx, api.ImageFilter{Name: uniqueImage})
 		require.NoError(t, err)
 		require.Len(t, machineImages, len(c.Machines))
 		for _, mi := range machineImages {
-			require.NoError(t, mi.Metadata.Err())
-			assert.Empty(t, mi.Images)
+			require.NoError(t, mi.Err)
+			assert.Empty(t, mi.Value.Images)
 		}
 	})
 
@@ -1450,10 +1403,8 @@ myapp.example.com {
 				MonitorPeriod: &monitorPeriod,
 			},
 		}
-		deployment := cli.NewDeployment(spec, nil)
-
 		start := time.Now()
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		duration := time.Since(start)
 		require.NoError(t, err)
 
@@ -1497,10 +1448,8 @@ myapp.example.com {
 				MonitorPeriod: &monitorPeriod,
 			},
 		}
-		deployment := cli.NewDeployment(spec, nil)
-
 		start := time.Now()
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		duration := time.Since(start)
 		require.Error(t, err)
 
@@ -1537,10 +1486,8 @@ myapp.example.com {
 				MonitorPeriod: &monitorPeriod,
 			},
 		}
-		deployment := cli.NewDeployment(spec, nil)
-
 		start := time.Now()
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		duration := time.Since(start)
 		require.Error(t, err)
 
@@ -1573,10 +1520,8 @@ myapp.example.com {
 				MonitorPeriod: &monitorPeriod,
 			},
 		}
-		deployment := cli.NewDeployment(spec, nil)
-
 		start := time.Now()
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		duration := time.Since(start)
 		require.Error(t, err)
 
@@ -1593,10 +1538,9 @@ func TestServiceLifecycle(t *testing.T) {
 
 	clusterName := "ucind-test.service"
 	ctx := context.Background()
-	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 3}, true)
+	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 3})
 
-	cli, err := c.Machines[0].Connect(ctx)
-	require.NoError(t, err)
+	cli := visitCluster(t, c)
 
 	t.Run("create container with spec defaults", func(t *testing.T) {
 		t.Parallel()
@@ -1610,19 +1554,20 @@ func TestServiceLifecycle(t *testing.T) {
 			},
 		}
 
-		resp, err := cli.CreateContainer(ctx, serviceID, spec, c.Machines[0].Name)
+		owner := cli.OnMachine(c.Machines[0].ID, c.Machines[0].Name, spec.Name)
+		resp, err := owner.CreateContainer(ctx, serviceID, spec)
 		require.NoError(t, err)
 		assert.NotEmpty(t, resp.ID)
 
 		t.Cleanup(func() {
-			err := cli.RemoveContainer(ctx, serviceID, resp.ID, container.RemoveOptions{Force: true})
+			err := owner.RemoveContainer(ctx, resp.ID, container.RemoveOptions{Force: true})
 			if !errors.Is(err, api.ErrNotFound) {
 				require.NoError(t, err)
 			}
 		})
 
 		// Verify container configuration.
-		mc, err := cli.InspectContainer(ctx, serviceID, resp.ID)
+		mc, err := owner.InspectContainer(ctx, resp.ID)
 		require.NoError(t, err)
 		assertContainerMatchesSpec(t, mc.Container, spec)
 	})
@@ -1744,7 +1689,7 @@ func TestServiceLifecycle(t *testing.T) {
 			"container-spec-full-custom-volume",
 		}
 		for _, name := range volumeNames {
-			_, err = cli.CreateVolume(ctx, c.Machines[0].Name, volume.CreateOptions{Name: name})
+			_, err := cli.CreateVolume(ctx, c.Machines[0].Name, volume.CreateOptions{Name: name})
 			require.NoError(t, err)
 
 			t.Cleanup(func() {
@@ -1755,19 +1700,20 @@ func TestServiceLifecycle(t *testing.T) {
 			})
 		}
 
-		resp, err := cli.CreateContainer(ctx, serviceID, spec, c.Machines[0].Name)
+		owner := cli.OnMachine(c.Machines[0].ID, c.Machines[0].Name, spec.Name)
+		resp, err := owner.CreateContainer(ctx, serviceID, spec)
 		require.NoError(t, err)
 		assert.NotEmpty(t, resp.ID)
 
 		t.Cleanup(func() {
-			err := cli.RemoveContainer(ctx, serviceID, resp.ID, container.RemoveOptions{Force: true})
+			err := owner.RemoveContainer(ctx, resp.ID, container.RemoveOptions{Force: true})
 			if !errors.Is(err, api.ErrNotFound) {
 				require.NoError(t, err)
 			}
 		})
 
 		// Verify container configuration.
-		mc, err := cli.InspectContainer(ctx, serviceID, resp.ID)
+		mc, err := owner.InspectContainer(ctx, resp.ID)
 		require.NoError(t, err)
 		assertContainerMatchesSpec(t, mc.Container, spec)
 	})
@@ -1784,7 +1730,7 @@ func TestServiceLifecycle(t *testing.T) {
 		}
 
 		for _, invalidID := range invalidIDs {
-			_, err := cli.CreateContainer(ctx, invalidID, spec, c.Machines[0].Name)
+			_, err := cli.OnMachine(c.Machines[0].ID, c.Machines[0].Name, spec.Name).CreateContainer(ctx, invalidID, spec)
 			require.ErrorContains(t, err, "invalid service ID")
 		}
 	})
@@ -1800,28 +1746,29 @@ func TestServiceLifecycle(t *testing.T) {
 			},
 		}
 
-		ctr, err := cli.CreateContainer(ctx, serviceID, spec, c.Machines[0].Name)
+		owner := cli.OnMachine(c.Machines[0].ID, c.Machines[0].Name, spec.Name)
+		ctr, err := owner.CreateContainer(ctx, serviceID, spec)
 		require.NoError(t, err)
 		assert.NotEmpty(t, ctr.ID)
 
 		t.Cleanup(func() {
-			err := cli.RemoveContainer(ctx, serviceID, ctr.ID, container.RemoveOptions{Force: true})
+			err := owner.RemoveContainer(ctx, ctr.ID, container.RemoveOptions{Force: true})
 			if !errors.Is(err, api.ErrNotFound) {
 				require.NoError(t, err)
 			}
 		})
 
-		err = cli.StartContainer(ctx, serviceID, ctr.ID)
+		err = owner.StartContainer(ctx, ctr.ID)
 		require.NoError(t, err)
 
 		timeout := 1
-		err = cli.StopContainer(ctx, serviceID, ctr.ID, container.StopOptions{Timeout: &timeout})
+		err = owner.StopContainer(ctx, ctr.ID, container.StopOptions{Timeout: &timeout})
 		require.NoError(t, err)
 
-		err = cli.RemoveContainer(ctx, serviceID, ctr.ID, container.RemoveOptions{})
+		err = owner.RemoveContainer(ctx, ctr.ID, container.RemoveOptions{})
 		require.NoError(t, err)
 
-		err = cli.RemoveContainer(ctx, serviceID, ctr.ID, container.RemoveOptions{})
+		err = owner.RemoveContainer(ctx, ctr.ID, container.RemoveOptions{})
 		require.ErrorIs(t, err, api.ErrNotFound)
 	})
 
@@ -1841,20 +1788,21 @@ func TestServiceLifecycle(t *testing.T) {
 			Labels: map[string]string{"tier": "frontend"},
 		}
 
-		ctr, err := cli.CreateContainer(ctx, serviceID, spec, c.Machines[0].Name)
+		owner := cli.OnMachine(c.Machines[0].ID, c.Machines[0].Name, spec.Name)
+		ctr, err := owner.CreateContainer(ctx, serviceID, spec)
 		require.NoError(t, err)
 
 		t.Cleanup(func() {
-			err := cli.RemoveContainer(ctx, serviceID, ctr.ID, container.RemoveOptions{Force: true})
+			err := owner.RemoveContainer(ctx, ctr.ID, container.RemoveOptions{Force: true})
 			if !errors.Is(err, api.ErrNotFound) {
 				require.NoError(t, err)
 			}
 		})
 
-		require.NoError(t, cli.StartContainer(ctx, serviceID, ctr.ID))
+		require.NoError(t, owner.StartContainer(ctx, ctr.ID))
 
 		// Update the CPU and memory limits and replace the service labels.
-		err = cli.UpdateContainer(ctx, serviceID, ctr.ID, api.UpdateContainerOptions{
+		err = owner.UpdateContainer(ctx, ctr.ID, api.UpdateContainerOptions{
 			CPU:               new(int64(200 * api.MilliCore)),
 			Memory:            new(int64(40 * units.MiB)),
 			MemoryReservation: new(int64(10 * units.MiB)),
@@ -1867,7 +1815,7 @@ func TestServiceLifecycle(t *testing.T) {
 		spec.Container.Resources.MemoryReservation = 10 * units.MiB
 		spec.Labels = map[string]string{"tier": "backend"}
 
-		mc, err := cli.InspectContainer(ctx, serviceID, ctr.ID)
+		mc, err := owner.InspectContainer(ctx, ctr.ID)
 		require.NoError(t, err)
 		assert.Equal(t, ctr.ID, mc.Container.ID, "Expected container to be updated in place")
 		assert.True(t, mc.Container.State.Running, "Expected container to keep running")
@@ -1877,43 +1825,43 @@ func TestServiceLifecycle(t *testing.T) {
 			"Expected swap limit to be twice the memory limit")
 
 		// Remove all service labels and leave the limits unchanged.
-		err = cli.UpdateContainer(ctx, serviceID, ctr.ID, api.UpdateContainerOptions{
+		err = owner.UpdateContainer(ctx, ctr.ID, api.UpdateContainerOptions{
 			ServiceLabels: &map[string]string{},
 		})
 		require.NoError(t, err)
 		spec.Labels = nil
 
-		mc, err = cli.InspectContainer(ctx, serviceID, ctr.ID)
+		mc, err = owner.InspectContainer(ctx, ctr.ID)
 		require.NoError(t, err)
 		assertContainerMatchesSpec(t, mc.Container, spec)
 		assert.Nil(t, mc.Container.ServiceSpec.Labels)
 
 		// A limit can't be removed without recreating the container.
-		err = cli.UpdateContainer(ctx, serviceID, ctr.ID, api.UpdateContainerOptions{Memory: new(int64(0))})
+		err = owner.UpdateContainer(ctx, ctr.ID, api.UpdateContainerOptions{Memory: new(int64(0))})
 		require.ErrorContains(t, err, "memory limit can't be removed")
 
-		mc, err = cli.InspectContainer(ctx, serviceID, ctr.ID)
+		mc, err = owner.InspectContainer(ctx, ctr.ID)
 		require.NoError(t, err)
 		assertContainerMatchesSpec(t, mc.Container, spec)
 
 		// Service labels with an invalid key format are rejected.
-		err = cli.UpdateContainer(ctx, serviceID, ctr.ID, api.UpdateContainerOptions{
+		err = owner.UpdateContainer(ctx, ctr.ID, api.UpdateContainerOptions{
 			ServiceLabels: &map[string]string{"my label": ""},
 		})
 		require.ErrorContains(t, err, "must not contain whitespace")
 
 		// The daemon accepts reserved service labels because Uncloud sets its own labels on services.
-		err = cli.UpdateContainer(ctx, serviceID, ctr.ID, api.UpdateContainerOptions{
+		err = owner.UpdateContainer(ctx, ctr.ID, api.UpdateContainerOptions{
 			ServiceLabels: &map[string]string{"uncloud.future": ""},
 		})
 		require.NoError(t, err)
 
-		mc, err = cli.InspectContainer(ctx, serviceID, ctr.ID)
+		mc, err = owner.InspectContainer(ctx, ctr.ID)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]string{"uncloud.future": ""}, mc.Container.ServiceSpec.Labels)
 
-		require.NoError(t, cli.RemoveContainer(ctx, serviceID, ctr.ID, container.RemoveOptions{Force: true}))
-		err = cli.UpdateContainer(ctx, serviceID, ctr.ID, api.UpdateContainerOptions{
+		require.NoError(t, owner.RemoveContainer(ctx, ctr.ID, container.RemoveOptions{Force: true}))
+		err = owner.UpdateContainer(ctx, ctr.ID, api.UpdateContainerOptions{
 			ServiceLabels: &map[string]string{"tier": "frontend"},
 		})
 		require.ErrorIs(t, err, api.ErrNotFound)
@@ -2138,8 +2086,7 @@ func TestServiceLifecycle(t *testing.T) {
 			},
 			Replicas: 3,
 		}
-		deployment := cli.NewDeployment(spec, nil)
-		_, err := deployment.Run(ctx)
+		err := cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -2440,7 +2387,7 @@ func TestServiceLifecycle(t *testing.T) {
 				Command: []string{"sleep", "infinity"},
 			},
 		}
-		_, err = cli.RunService(ctx, wgetSvcSpec)
+		_, err := cli.RunService(ctx, wgetSvcSpec)
 		require.NoError(t, err)
 
 		wgetSvc, err := cli.InspectService(ctx, wgetServiceName)

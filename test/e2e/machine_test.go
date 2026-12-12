@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/ucind"
 	"github.com/psviderski/uncloud/pkg/api"
@@ -20,11 +21,11 @@ func TestMachineOperations(t *testing.T) {
 
 	name := "ucind-test.machine-ops"
 	ctx := context.Background()
-	c, _ := createTestCluster(t, name, ucind.CreateClusterOptions{Machines: 3}, true)
+	c, _ := createTestCluster(t, name, ucind.CreateClusterOptions{Machines: 3})
 
-	cli, err := c.Machines[0].Connect(ctx)
+	cli, err := client.Visit(ctx, c.WaypostDir, c.Machines[0].ID)
 	require.NoError(t, err)
-	defer cli.Close()
+	defer func() { cli.Close() }()
 
 	// waitMachineName waits until the connected machine's store view reports the given name for the machine.
 	// Updates are applied on the target machine and replicated through the cluster store, so they are not
@@ -457,22 +458,8 @@ func TestMachineOperations(t *testing.T) {
 	})
 
 	t.Run("remove machine clears container records from cluster store", func(t *testing.T) {
-		// The Caddy controller needs a local Caddy container to supply the global config before it can generate
-		// routes. Place it on the connected machine by ID because earlier tests rename that machine.
-		caddyDeployment, err := cli.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{
-			Placement: api.Placement{Machines: []string{c.Machines[0].ID}},
-		})
-		require.NoError(t, err)
-		monitorPeriod := 5 * time.Second
-		caddyDeployment.Spec.UpdateConfig.MonitorPeriod = &monitorPeriod
-		_, err = caddyDeployment.Run(ctx)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			err := cli.RemoveService(ctx, client.CaddyServiceName)
-			if err != nil && !errors.Is(err, api.ErrNotFound) {
-				assert.NoError(t, err)
-			}
-		})
+		deployTestIngress(t, cli, c.Machines[0].ID)
+		t.Cleanup(func() { removeServices(t, cli, client.CaddyServiceName) })
 
 		// Deploy a global service with an HTTP ingress port so the auto-generated Caddyfile lists
 		// each container's IP as an upstream.
@@ -499,7 +486,7 @@ func TestMachineOperations(t *testing.T) {
 				assert.NoError(t, err)
 			}
 		})
-		_, err = cli.NewDeployment(spec, nil).Run(ctx)
+		err = cli.DeployService(ctx, spec)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, serviceName)
@@ -521,8 +508,13 @@ func TestMachineOperations(t *testing.T) {
 		}, 15*time.Second, 100*time.Millisecond,
 			"expected Caddyfile to include both the to-be-removed and kept container IPs")
 
-		_, err = cli.RemoveMachine(ctx, &pb.RemoveMachineRequest{Id: removedMachine.ID})
+		require.NoError(t, cli.Close())
+		_, err = waypost.Remove(ctx, c.WaypostDir, removedMachine.ID)
 		require.NoError(t, err)
+		survivor, err := client.Visit(ctx, c.WaypostDir, c.Machines[0].ID)
+		require.NoError(t, err)
+
+		cli = survivor
 
 		// After removal, the removed machine's container record should be gone from the cluster store,
 		// so the Caddy controller regenerates a Caddyfile without that upstream while keeping the
@@ -536,4 +528,18 @@ func TestMachineOperations(t *testing.T) {
 		}, 15*time.Second, 100*time.Millisecond,
 			"expected Caddyfile to drop the removed machine's container IP and keep the rest")
 	})
+}
+
+// Routed replacements need a serving ingress to confirm the new configuration.
+func deployTestIngress(t *testing.T, cli *client.Client, machineID string) {
+	t.Helper()
+	config := "{\n  local_certs\n}"
+	spec, err := client.CaddyDeploymentOptions{
+		Config:    &config,
+		Placement: api.Placement{Machines: []string{machineID}},
+	}.ServiceSpec()
+	require.NoError(t, err)
+	monitor := 5 * time.Second
+	spec.UpdateConfig.MonitorPeriod = &monitor
+	require.NoError(t, cli.DeployService(t.Context(), spec))
 }

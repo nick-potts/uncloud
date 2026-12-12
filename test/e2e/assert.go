@@ -231,6 +231,7 @@ func renderRuntimeTemplatesForContainer(
 	t.Helper()
 
 	renderedSpec, err := spec.RenderRuntimeTemplates(api.RuntimeTemplateContext{
+		DataDir:   "/var/lib/ucind",
 		Container: api.RuntimeTemplateContainerContext{Name: containerName},
 	})
 	require.NoError(t, err)

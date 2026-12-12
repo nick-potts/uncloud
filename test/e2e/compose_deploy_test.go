@@ -10,6 +10,7 @@ import (
 	"github.com/docker/docker/api/types/volume"
 	"github.com/psviderski/uncloud/internal/ucind"
 	"github.com/psviderski/uncloud/pkg/api"
+	"github.com/psviderski/uncloud/pkg/client"
 	"github.com/psviderski/uncloud/pkg/client/compose"
 	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/psviderski/uncloud/pkg/client/operation"
@@ -22,10 +23,9 @@ func TestComposeDeployment(t *testing.T) {
 
 	clusterName := "ucind-test.compose-deploy"
 	ctx := context.Background()
-	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 3}, true)
+	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 3})
 
-	cli, err := c.Machines[0].Connect(ctx)
-	require.NoError(t, err)
+	cli := visitCluster(t, c)
 
 	t.Run("basic with published ports", func(t *testing.T) {
 		t.Parallel()
@@ -38,14 +38,11 @@ func TestComposeDeployment(t *testing.T) {
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-basic.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Services, 1, "Expected 1 service to deploy")
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -86,9 +83,9 @@ func TestComposeDeployment(t *testing.T) {
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-runtime.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
-		require.NoError(t, deployment.Run(ctx))
+		require.NoError(t, plan.Execute(ctx, cli))
 
 		svc, err := cli.InspectService(ctx, name)
 		require.NoError(t, err)
@@ -122,6 +119,7 @@ func TestComposeDeployment(t *testing.T) {
 
 	t.Run("multi-service deployment with redeploy and recreate", func(t *testing.T) {
 		t.Parallel()
+		deployTestIngress(t, cli, c.Machines[0].ID)
 
 		serviceNames := []string{
 			"test-compose-multi-web",
@@ -129,21 +127,18 @@ func TestComposeDeployment(t *testing.T) {
 			"test-compose-multi-worker",
 		}
 		t.Cleanup(func() {
-			removeServices(t, cli, serviceNames...)
+			removeServices(t, cli, append(serviceNames, client.CaddyServiceName)...)
 		})
 
 		// Initial deployment.
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-multi-service.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Services, 3, "Expected 3 services to deploy")
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		// Verify web service.
@@ -157,7 +152,8 @@ func TestComposeDeployment(t *testing.T) {
 					"SERVICE": "web",
 					"VERSION": "1.0",
 				},
-				Image: "portainer/pause:3.9",
+				Image:   "busybox:1.37.0-musl",
+				Command: []string{"httpd", "-f", "-p", "80"},
 			},
 			Ports: []api.PortSpec{
 				{
@@ -211,23 +207,17 @@ func TestComposeDeployment(t *testing.T) {
 			Union(serviceContainerIDs(workerSvc))
 
 		// Redeploy without changes - should be up to date.
-		redeploy, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		redeployPlan, err := redeploy.Plan(ctx)
+		redeployPlan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.True(t, redeployPlan.IsEmpty(), "Expected no operations - deployment should be up to date")
 
 		// Deploy with ForceRecreate - should recreate all service containers.
-		strategy := &deploy.RollingStrategy{ForceRecreate: true}
-		recreateDeploy, err := compose.NewDeploymentWithStrategy(ctx, cli, project, strategy)
-		require.NoError(t, err)
-
-		recreatePlan, err := recreateDeploy.Plan(ctx)
+		opts := deploy.Options{ForceRecreate: true}
+		recreatePlan, err := compose.PlanProject(ctx, cli, project, opts)
 		require.NoError(t, err)
 		assert.Len(t, recreatePlan.Services, 3, "Expected 3 services to be recreated")
 
-		err = recreateDeploy.Run(ctx)
+		err = recreatePlan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		// Verify services match the expected specs after recreate.
@@ -247,7 +237,7 @@ func TestComposeDeployment(t *testing.T) {
 		afterContainers := serviceContainerIDs(webSvcAfter).
 			Union(serviceContainerIDs(apiSvcAfter)).
 			Union(serviceContainerIDs(workerSvcAfter))
-		assert.NotEqual(t, containers.ToSlice(), afterContainers.ToSlice(),
+		assert.Empty(t, containers.Intersect(afterContainers).ToSlice(),
 			"Expected containers to be recreated after deployment with ForceRecreate strategy")
 	})
 
@@ -274,26 +264,19 @@ func TestComposeDeployment(t *testing.T) {
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-volumes.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		_, err = deployment.Plan(ctx)
+		_, err = compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.ErrorContains(t, err, "external volumes not found: 'test-compose-volumes-external'")
 
 		externalVolumeOpts := volume.CreateOptions{Name: "test-compose-volumes-external"}
 		externalVolume, err := cli.CreateVolume(ctx, c.Machines[2].Name, externalVolumeOpts)
 		require.NoError(t, err)
 
-		// Recreate the deployment as it caches the cluster state.
-		deployment, err = compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Volumes, 2, "Expected 2 volume creation operations")
 		assert.Len(t, plan.Services, 3, "Expected 3 services to deploy")
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		// Verify data1 and data2 volumes have been created.
@@ -441,10 +424,7 @@ func TestComposeDeployment(t *testing.T) {
 			"service3 should be on the same machine as external volume")
 
 		// Verify deployment is up-to-date.
-		deployment, err = compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err = deployment.Plan(ctx)
+		plan, err = compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.True(t, plan.IsEmpty(), "Expected no new operations after deployment")
 	})
@@ -460,14 +440,11 @@ func TestComposeDeployment(t *testing.T) {
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-placement.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Services, 1, "Expected 1 service to deploy")
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -513,14 +490,11 @@ func TestComposeDeployment(t *testing.T) {
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-placement-nonexistent.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Services, 1, "Expected 1 service to deploy")
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -561,14 +535,11 @@ func TestComposeDeployment(t *testing.T) {
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-placement-comma.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Services, 1, "Expected 1 service to deploy")
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -621,9 +592,9 @@ services:
 
 		project, err := compose.LoadProjectFromContent(ctx, composeYAML("frontend", "64m"))
 		require.NoError(t, err)
-		deployment, err := compose.NewDeployment(ctx, cli, project)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
-		require.NoError(t, deployment.Run(ctx))
+		require.NoError(t, plan.Execute(ctx, cli))
 
 		svc, err := cli.InspectService(ctx, name)
 		require.NoError(t, err)
@@ -648,17 +619,14 @@ services:
 		// Changing the service labels and memory limit should update the containers in place.
 		project, err = compose.LoadProjectFromContent(ctx, composeYAML("backend", "128m"))
 		require.NoError(t, err)
-		deployment, err = compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err = compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		require.Len(t, plan.Services, 1)
 		require.Len(t, plan.Services[0].Operations, 2)
 		for _, op := range plan.Services[0].Operations {
 			assert.IsType(t, &operation.UpdateContainerOperation{}, op)
 		}
-		require.NoError(t, deployment.Run(ctx))
+		require.NoError(t, plan.Execute(ctx, cli))
 
 		// The updated spec propagates to the cluster store asynchronously.
 		expectedSpec.Labels = map[string]string{"tier": "backend"}
@@ -690,11 +658,7 @@ volumes:
 `)
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeploymentWithStrategy(ctx, cli, project,
-			&deploy.RollingStrategy{ForceRecreate: true})
-		require.NoError(t, err)
-
-		plan, err := deployment.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{ForceRecreate: true})
 		require.NoError(t, err)
 
 		assert.Len(t, plan.Volumes, 1, "Expected 1 volume creation operation")
@@ -716,10 +680,10 @@ volumes:
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-global-volume.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err, "Global deployment should auto-create volumes on all machines")
 
 		// Verify volumes were created on all machines.
@@ -755,10 +719,10 @@ volumes:
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-predeploy.yaml"})
 		require.NoError(t, err)
 
-		deployment, err := compose.NewDeployment(ctx, cli, project)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 
-		err = deployment.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)

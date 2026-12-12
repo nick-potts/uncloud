@@ -28,8 +28,7 @@ func deployTestService(t *testing.T, ctx context.Context, cli *client.Client, na
 		},
 	}
 
-	deployment := cli.NewDeployment(spec, nil)
-	_, err := deployment.Run(ctx)
+	err := cli.DeployService(ctx, spec)
 	require.NoError(t, err)
 
 	// Wait for all replicas to be running
@@ -55,7 +54,7 @@ func TestExecBasicCommands(t *testing.T) {
 
 	clusterName := "ucind-test.exec-basic"
 	ctx := context.Background()
-	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 1}, true)
+	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 1})
 
 	cli, err := c.Machines[0].Connect(ctx)
 	require.NoError(t, err)
