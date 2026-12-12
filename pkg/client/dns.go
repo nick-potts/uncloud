@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,146 +17,93 @@ import (
 	"github.com/docker/compose/v2/pkg/progress"
 	"github.com/psviderski/uncloud/api/pb"
 	cliprogress "github.com/psviderski/uncloud/internal/cli/progress"
+	"github.com/psviderski/uncloud/internal/dns"
 	"github.com/psviderski/uncloud/internal/machine/caddyconfig"
 	"github.com/psviderski/uncloud/pkg/api"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
-// GetDomain returns the cluster domain or api.ErrNotFound if none is configured.
-func (cli *Client) GetDomain(ctx context.Context) (api.ClusterDomain, error) {
-	domain, err := cli.ClusterClient.GetDomain(ctx, nil)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			return api.ClusterDomain{}, api.ErrNotFound
-		}
-		return api.ClusterDomain{}, err
+// GetDomain reads the operator's default. Service owners receive resolved names.
+func (cli *Client) GetDomain(context.Context) (api.ClusterDomain, error) {
+	if cli.operatorDir == "" {
+		return api.ClusterDomain{}, api.ErrNotFound
 	}
+	d, err := dns.Read(cli.operatorDir)
+	if err == nil && d.Name == "" {
+		err = api.ErrNotFound
+	}
+	return api.ClusterDomain{Name: d.Name, Reserved: d.Endpoint != ""}, err
+}
 
-	return api.ClusterDomain{
-		Name: domain.Name,
-		// Older daemons (<0.21) omit Reserved and only support reserved domains.
-		Reserved: domain.Reserved == nil || domain.GetReserved(),
-	}, nil
+func (cli *Client) ReserveDomain(ctx context.Context, endpoint string) (string, error) {
+	return dns.Reserve(ctx, cli.operatorDir, endpoint)
 }
 
 var ErrNoReachableMachines = errors.New("no internet-reachable machines running service containers")
 
-// CreateIngressRecords verifies which machines running the specified service (typically Caddy) are reachable from
-// the internet, then creates DNS records for the cluster domain pointing to those machines. It tests each machine
-// by sending HTTP requests to their public IPs. Only machines that respond correctly with their machine ID are included
-// in the resulting DNS configuration. The domain must be reserved in Uncloud DNS.
-// Returns the created DNS records or an error.
-func (cli *Client) CreateIngressRecords(ctx context.Context, serviceID string) ([]*pb.DNSRecord, error) {
-	domain, err := cli.GetDomain(ctx)
+// CreateIngressRecords checks public reachability from the operator, then
+// sends only the verified addresses to the DNS provider.
+func (cli *Client) CreateIngressRecords(ctx context.Context, serviceID string) ([]api.DNSRecord, error) {
+	domain, err := dns.Read(cli.operatorDir)
 	if err != nil {
-		return nil, fmt.Errorf("get cluster domain: %w", err)
+		return nil, err
 	}
-	if !domain.Reserved {
-		return nil, status.Error(codes.FailedPrecondition, "cluster domain is not reserved in Uncloud DNS")
-	}
-
 	svc, err := cli.InspectService(ctx, serviceID)
 	if err != nil {
-		return nil, fmt.Errorf("inspect service '%s': %w", serviceID, err)
+		return nil, fmt.Errorf("inspect service %q: %w", serviceID, err)
 	}
-
-	machineIDs := make(map[string]struct{}, len(svc.Containers))
-	for _, mc := range svc.Containers {
-		machineIDs[mc.MachineID] = struct{}{}
+	owners := make(map[string]bool)
+	for _, ctr := range svc.Containers {
+		owners[ctr.MachineID] = true
 	}
-
+	if len(owners) == 0 {
+		return nil, ErrNoReachableMachines
+	}
+	machines, err := cli.ListMachines(ctx, slices.Sorted(maps.Keys(owners)))
+	if err != nil {
+		return nil, err
+	}
+	reachable := make([]*pb.MachineInfo, len(machines))
 	var wg sync.WaitGroup
-	reachableMachines := make(chan *pb.MachineInfo)
-
-	for id := range machineIDs {
-		m, err := cli.InspectMachine(ctx, id)
-		if err != nil {
-			return nil, fmt.Errorf("inspect machine '%s': %w", id, err)
+	for i, m := range machines {
+		if m.Machine.PublicIp != nil {
+			wg.Go(func() {
+				if verifyCaddyReachable(ctx, m.Machine) == nil {
+					reachable[i] = m.Machine
+				}
+			})
 		}
-
-		if m.Machine.PublicIp == nil {
-			continue
-		}
-
-		wg.Go(func() {
-			if err = verifyCaddyReachable(ctx, m.Machine); err == nil {
-				reachableMachines <- m.Machine
-			}
-		})
 	}
-
-	go func() {
-		wg.Wait()
-		close(reachableMachines)
-	}()
-
-	var machines []*pb.MachineInfo
-	for m := range reachableMachines {
-		machines = append(machines, m)
+	wg.Wait()
+	records, err := ingressRecords(slices.DeleteFunc(reachable, func(m *pb.MachineInfo) bool { return m == nil }))
+	if err != nil {
+		return nil, err
 	}
+	return domain.CreateRecords(ctx, records)
+}
+
+func ingressRecords(machines []*pb.MachineInfo) ([]api.DNSRecord, error) {
 	if len(machines) == 0 {
 		return nil, ErrNoReachableMachines
 	}
-
-	req, err := getCreateDomainRecordsRequest(machines)
-	if err != nil {
-		return nil, fmt.Errorf("create CreateDomainRecordsRequest: %w", err)
-	}
-	resp, err := cli.CreateDomainRecords(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("create cluster domain records in Uncloud DNS: %w", err)
-	}
-
-	return resp.Records, nil
-}
-
-func getCreateDomainRecordsRequest(machines []*pb.MachineInfo) (*pb.CreateDomainRecordsRequest, error) {
-	if len(machines) == 0 {
-		return nil, fmt.Errorf("at least one machine must be provided")
-	}
-
-	var ipv4IngressIPs []string
-	var ipv6IngressIPs []string
-	var errs error
+	v4, v6 := api.DNSRecord{Name: "*", Type: "A"}, api.DNSRecord{Name: "*", Type: "AAAA"}
 	for _, m := range machines {
-		ip, _ := m.PublicIp.ToAddr()
+		ip, err := m.PublicIp.ToAddr()
+		if err != nil || !ip.IsValid() {
+			return nil, fmt.Errorf("invalid public IP for machine %q", m.Name)
+		}
 		if ip.Is4() {
-			ipv4IngressIPs = append(ipv4IngressIPs, ip.String())
-		} else if ip.Is6() {
-			ipv6IngressIPs = append(ipv6IngressIPs, ip.String())
+			v4.Values = append(v4.Values, ip.String())
 		} else {
-			// This is just a save guard, in case some special case is ever missed.
-			errs = errors.Join(errs, fmt.Errorf("machine with name %s (and ID: %s) has the public IP address '%s' which is neither IPv4 nor IPv6", m.Name, m.Id, ip.String()))
+			v6.Values = append(v6.Values, ip.String())
 		}
 	}
-	if errs != nil {
-		return nil, errs
+	var records []api.DNSRecord
+	for _, r := range []api.DNSRecord{v4, v6} {
+		if len(r.Values) > 0 {
+			records = append(records, r)
+		}
 	}
-
-	records := make([]*pb.DNSRecord, 0, 2)
-	if len(ipv4IngressIPs) > 0 {
-		records = append(records,
-			&pb.DNSRecord{
-				Name:   "*",
-				Type:   pb.DNSRecord_A,
-				Values: ipv4IngressIPs,
-			},
-		)
-	}
-	if len(ipv6IngressIPs) > 0 {
-		records = append(records,
-			&pb.DNSRecord{
-				Name:   "*",
-				Type:   pb.DNSRecord_AAAA,
-				Values: ipv6IngressIPs,
-			},
-		)
-	}
-
-	return &pb.CreateDomainRecordsRequest{
-		Records: records,
-	}, nil
+	return records, nil
 }
 
 // verifyCaddyReachable verifies that the Caddy service is reachable on the machine by its public IP.
