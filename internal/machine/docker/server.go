@@ -515,6 +515,12 @@ func (s *Server) CreateServiceContainer(
 		_ = s.client.ContainerRemove(ctx, resp.ID, container.RemoveOptions{RemoveVolumes: true})
 		return nil, status.Errorf(codes.Internal, "store service spec: %v", err)
 	}
+	// Docker emits create before we save the spec. Signal the observer only
+	// after the write. A subsequent start or full scan also discovers the ID.
+	select {
+	case s.service.created <- resp.ID:
+	default:
+	}
 
 	return &pb.CreateContainerResponse{Response: respBytes}, nil
 }

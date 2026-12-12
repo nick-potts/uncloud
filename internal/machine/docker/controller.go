@@ -3,72 +3,68 @@ package docker
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/psviderski/uncloud/internal/machine/store"
+	"github.com/psviderski/uncloud/pkg/api"
 )
 
-const (
-	NetworkName = "uncloud"
-	// EventsDebounceInterval defines how long to wait before processing the next Docker event. Multiple events
-	// occurring within this window will be processed together as a single event to prevent system overload.
-	EventsDebounceInterval = 100 * time.Millisecond
-	// SyncInterval defines a regular interval to sync containers to the cluster store.
-	SyncInterval = 30 * time.Second
-)
+const NetworkName = api.DockerNetworkName
 
-// Arm the stream first. Reopening it after a daemon restart also refreshes
-// the machine version. A slow sync coalesces events without a sender goroutine.
+// Subscribe before the first scan. Docker can lose events, so each reconnect
+// and periodic refresh rebuilds the owner's view from scratch.
 func (s *Service) WatchAndSyncContainers(ctx context.Context, st *store.Store, refreshProfile func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	opts := events.ListOptions{Filters: filters.NewArgs(
-		filters.Arg("scope", "local"), filters.Arg("type", string(events.ContainerEventType)),
-	)}
-	changes, failures := s.Client.Events(ctx, opts)
-	refreshProfile()
-	repair := time.NewTicker(SyncInterval)
+	changes, failures := s.Client.Events(ctx, events.ListOptions{Filters: filters.NewArgs(
+		filters.Arg("type", string(events.ContainerEventType)), filters.Arg("label", api.LabelManaged),
+		filters.Arg("event", "start"), filters.Arg("event", "die"), filters.Arg("event", "destroy"),
+		filters.Arg("event", "pause"), filters.Arg("event", "unpause"), filters.Arg("event", "health_status"),
+	)})
+	repair := time.NewTicker(30 * time.Second)
 	defer repair.Stop()
-	if err := s.syncContainersToStore(ctx, st); err != nil {
-		return err
-	}
-	var pending <-chan time.Time
+	var inventory []api.Replica
+	var id string
 	for {
+		if id == "" {
+			refreshProfile()
+			current, err := s.ListServiceContainers(ctx)
+			if err != nil {
+				return err
+			}
+			inventory = make([]api.Replica, len(current))
+			for i, ctr := range current {
+				inventory[i] = ctr.Replica()
+			}
+		} else {
+			// Events identify the changed container. Docker decides its current
+			// state, including whether it has since been removed.
+			ctr, err := s.InspectServiceContainer(ctx, id)
+			if err != nil && !errdefs.IsNotFound(err) {
+				return err
+			}
+			inventory = slices.DeleteFunc(inventory, func(r api.Replica) bool { return r.ID == id })
+			if err == nil {
+				inventory = append(inventory, ctr.Replica())
+			}
+		}
+		if err := st.PublishContainers(ctx, inventory); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case err := <-failures:
 			return fmt.Errorf("Docker event stream ended: %w", err)
-		case e := <-changes:
-			switch e.Action {
-			case events.ActionCreate, events.ActionStart, events.ActionStop, events.ActionPause, events.ActionUnPause,
-				events.ActionKill, events.ActionDie, events.ActionOOM, events.ActionDestroy,
-				events.ActionHealthStatusRunning, events.ActionHealthStatusHealthy, events.ActionHealthStatusUnhealthy:
-				if pending == nil {
-					pending = time.After(EventsDebounceInterval)
-				}
-			}
-			continue
-		case <-pending:
-		case <-s.ContainersChanged():
+		case event := <-changes:
+			id = event.Actor.ID
+		case id = <-s.created:
 		case <-repair.C:
-			refreshProfile()
+			id = ""
 		}
-		if err := s.syncContainersToStore(ctx, st); err != nil {
-			return err
-		}
-		pending = nil
 	}
-}
-
-func (s *Service) syncContainersToStore(ctx context.Context, st *store.Store) error {
-	// List containers for all services, including stopped ones and deployment hooks.
-	result, err := s.ListServiceContainers(ctx)
-	if err != nil {
-		return fmt.Errorf("list service containers: %w", err)
-	}
-
-	return st.PublishContainers(ctx, result)
 }

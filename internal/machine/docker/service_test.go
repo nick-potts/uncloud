@@ -136,10 +136,11 @@ func TestFailedInspectionKeepsLastInventory(t *testing.T) {
 	ctx := t.Context()
 	st := testwaypost.View(t, map[string][]api.Replica{"a": {{ID: "web"}}})
 	engine := NewMockAPIClient(t)
-	engine.EXPECT().ContainerList(ctx, mock.Anything).Return([]container.Summary{{ID: "web"}}, nil)
-	engine.EXPECT().ContainerInspect(ctx, "web").Return(container.InspectResponse{}, io.ErrUnexpectedEOF)
+	engine.EXPECT().Events(mock.Anything, mock.Anything).Return(nil, nil)
+	engine.EXPECT().ContainerList(mock.Anything, mock.Anything).Return([]container.Summary{{ID: "web"}}, nil)
+	engine.EXPECT().ContainerInspect(mock.Anything, "web").Return(container.InspectResponse{}, io.ErrUnexpectedEOF)
 	service := NewService(engine, t.TempDir())
-	require.ErrorIs(t, service.syncContainersToStore(ctx, st), io.ErrUnexpectedEOF)
+	require.ErrorIs(t, service.WatchAndSyncContainers(ctx, st, func() {}), io.ErrUnexpectedEOF)
 	view, _, err := st.Containers()
 	require.NoError(t, err)
 	require.Len(t, view, 1)
@@ -205,7 +206,7 @@ func TestContainerSpecSurvivesRestart(t *testing.T) {
 
 	labels := map[string]string{"version": "two"}
 	require.NoError(t, s.UpdateServiceContainer(ctx, "web", api.UpdateContainerOptions{ServiceLabels: &labels}))
-	require.Len(t, s.ContainersChanged(), 1)
+	require.Empty(t, s.created, "a label change only updates the owner spec")
 	// Readers that opened the previous spec must still see it in full.
 	var old api.ServiceSpec
 	require.NoError(t, json.NewDecoder(before).Decode(&old))
@@ -262,5 +263,5 @@ func TestUpdateCannotRestoreRemovedSpec(t *testing.T) {
 	_, err := server.UpdateServiceContainer(ctx, &pb.UpdateServiceContainerRequest{Id: id, Cpu: &cpu})
 	require.Equal(t, codes.NotFound, status.Code(err))
 	require.NoFileExists(t, s.specPath(id))
-	require.Empty(t, s.ContainersChanged())
+	require.Empty(t, s.created)
 }

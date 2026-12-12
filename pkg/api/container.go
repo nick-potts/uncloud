@@ -14,8 +14,7 @@ import (
 )
 
 const (
-	// DockerNetworkName is the name of the Docker network used by uncloud. Keep the value in sync with NetworkName
-	// in internal/machine/docker/manager.go.
+	// DockerNetworkName is the workload bridge on each machine.
 	DockerNetworkName = "uncloud"
 
 	// LabelReservedPrefix is the prefix of labels reserved for Uncloud that users can't set on services and containers.

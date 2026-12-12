@@ -24,17 +24,17 @@ import (
 
 // Service combines Docker's live state with the desired spec for each container.
 type Service struct {
-	Client            client.APIClient
-	dataDir           string
-	specMu            sync.Mutex
-	containersChanged chan struct{}
+	Client  client.APIClient
+	dataDir string
+	specMu  sync.Mutex
+	created chan string
 }
 
 func NewService(client client.APIClient, dataDir string) *Service {
 	return &Service{
-		Client:            client,
-		dataDir:           dataDir,
-		containersChanged: make(chan struct{}, 1),
+		Client:  client,
+		dataDir: dataDir,
+		created: make(chan string, 1),
 	}
 }
 
@@ -55,24 +55,15 @@ func (s *Service) saveSpec(id string, spec api.ServiceSpec) error {
 	return atomicwriter.WriteFile(path, data, 0o600)
 }
 
-// NotifyContainersChanged wakes the controller when a spec changes without a Docker event.
-func (s *Service) NotifyContainersChanged() {
-	select {
-	case s.containersChanged <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Service) ContainersChanged() <-chan struct{} {
-	return s.containersChanged
-}
-
 func (s *Service) InspectServiceContainer(ctx context.Context, nameOrID string) (api.ServiceContainer, error) {
 	var serviceCtr api.ServiceContainer
 
 	ctr, err := s.Client.ContainerInspect(ctx, nameOrID)
 	if err != nil {
 		return serviceCtr, err
+	}
+	if ctr.ContainerJSONBase == nil || ctr.Config == nil {
+		return serviceCtr, errors.New("incomplete Docker inspection")
 	}
 	if _, ok := ctr.Config.Labels[api.LabelManaged]; !ok {
 		return serviceCtr, fmt.Errorf("container '%s' is not managed by Uncloud", nameOrID)
@@ -171,7 +162,6 @@ func (s *Service) UpdateServiceContainer(ctx context.Context, id string, opts ap
 	if err := s.saveSpec(ctr.ID, spec); err != nil {
 		return fmt.Errorf("update service spec: %w", err)
 	}
-	s.NotifyContainersChanged()
 
 	return nil
 }

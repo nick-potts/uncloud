@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/machine/cluster"
 	"github.com/psviderski/uncloud/internal/machine/store"
@@ -89,17 +88,13 @@ func TestMeshTwoMachines(t *testing.T) {
 	require.Equal(t, "v2", members.Machines[1].Machine.DockerVersion)
 
 	// Even identical Docker IDs belong to separate publishers.
-	containerFor := func(service string) []api.ServiceContainer {
-		return []api.ServiceContainer{{Container: api.Container{InspectResponse: container.InspectResponse{
-			ContainerJSONBase: &container.ContainerJSONBase{ID: "same-id"},
-			Config:            &container.Config{Image: service + ":v1", Labels: map[string]string{api.LabelServiceID: "id-" + service, api.LabelServiceName: service}, Env: []string{"TOKEN=local-only"}},
-		}}}}
+	containerFor := func(service string) []api.Replica {
+		return []api.Replica{{ID: "same-id", Image: service + ":v1", ServiceID: "id-" + service, ServiceName: service}}
 	}
 	local := containerFor("web")
-	local[0].ServiceSpec.Caddy = &api.CaddySpec{Config: "private-template"}
+	local[0].Caddy = "private-template"
 	require.NoError(t, a.PublishContainers(ctx, local))
 	require.NoError(t, b.PublishContainers(ctx, containerFor("jobs")))
-	require.Equal(t, []string{"TOKEN=local-only"}, local[0].Config.Env)
 	for _, replica := range []*store.Store{a, b} {
 		for {
 			records, ch, err := replica.Containers()
@@ -116,7 +111,7 @@ func TestMeshTwoMachines(t *testing.T) {
 	require.True(t, all[0].Caddy == "private-template" || all[1].Caddy == "private-template")
 	require.NoError(t, a.PublishContainers(ctx, local))
 	tooLarge := containerFor("jobs")
-	tooLarge[0].Config.Image = strings.Repeat("x", 4<<20)
+	tooLarge[0].Image = strings.Repeat("x", 4<<20)
 	require.ErrorContains(t, b.PublishContainers(ctx, tooLarge), "oversize")
 	kept, _, err := b.Containers()
 	require.NoError(t, err)
@@ -143,7 +138,6 @@ func TestMeshTwoMachines(t *testing.T) {
 		require.Len(t, svc.Containers, 1)
 		payload, err := json.Marshal(svc)
 		require.NoError(t, err)
-		require.NotContains(t, string(payload), "local-only")
 		require.NotContains(t, string(payload), "private-template")
 		if svc.Name == "web" {
 			require.True(t, svc.Containers[0].CustomIngress)
@@ -153,7 +147,7 @@ func TestMeshTwoMachines(t *testing.T) {
 
 	// A failed inspection preserves the old inventory. An empty successful
 	// snapshot withdraws only the local machine's contribution.
-	require.Error(t, a.PublishContainers(ctx, []api.ServiceContainer{{}}))
+	require.Error(t, a.PublishContainers(ctx, []api.Replica{{}}))
 	require.NoError(t, a.PublishContainers(ctx, nil))
 	await(changed)
 	services, err = cli.ListServices(ctx)
