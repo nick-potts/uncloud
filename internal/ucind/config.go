@@ -4,18 +4,11 @@ import (
 	"fmt"
 
 	"github.com/psviderski/uncloud/internal/cli/config"
+	"github.com/psviderski/uncloud/internal/machine/cluster"
 )
 
-type ConfigUpdater struct {
-	path string
-}
-
-func NewConfigUpdater(path string) *ConfigUpdater {
-	return &ConfigUpdater{path: path}
-}
-
-func (u *ConfigUpdater) AddCluster(c Cluster) error {
-	cfg, err := config.NewFromFile(u.path)
+func (p *Provisioner) addClusterToConfig(c Cluster) error {
+	cfg, err := config.NewFromFile(p.configPath)
 	if err != nil {
 		return fmt.Errorf("read Uncloud config: %w", err)
 	}
@@ -26,11 +19,14 @@ func (u *ConfigUpdater) AddCluster(c Cluster) error {
 
 	clusterCfg := &config.Context{
 		Name:        c.Name,
+		WaypostDir:  c.WaypostDir,
+		Network:     cluster.DefaultNetwork.String(),
 		Connections: make([]config.MachineConnection, len(c.Machines)),
 	}
 	for i, m := range c.Machines {
 		clusterCfg.Connections[i] = config.MachineConnection{
-			TCP: &m.APIAddress,
+			TCP:       &m.APIAddress,
+			MachineID: m.ID,
 		}
 	}
 
@@ -43,8 +39,8 @@ func (u *ConfigUpdater) AddCluster(c Cluster) error {
 	return nil
 }
 
-func (u *ConfigUpdater) RemoveCluster(name string) error {
-	cfg, err := config.NewFromFile(u.path)
+func (p *Provisioner) removeClusterFromConfig(name string) error {
+	cfg, err := config.NewFromFile(p.configPath)
 	if err != nil {
 		return fmt.Errorf("read Uncloud config: %w", err)
 	}

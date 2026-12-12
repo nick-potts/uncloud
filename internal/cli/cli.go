@@ -2,32 +2,30 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/docker/cli/cli/streams"
+	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/cli/config"
-	"github.com/psviderski/uncloud/internal/machine"
 	"github.com/psviderski/uncloud/internal/machine/cluster"
-	"github.com/psviderski/uncloud/internal/machine/network"
-	"github.com/psviderski/uncloud/internal/sshexec"
+	"github.com/psviderski/uncloud/internal/machine/store"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client"
 	"github.com/psviderski/uncloud/pkg/client/connector"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-const (
-	// DefaultSSHKeyPath is the fallback location for the SSH private key when provisioning remote machines.
-	// Used when no key is explicitly provided and SSH agent authentication fails.
-	DefaultSSHKeyPath  = "~/.ssh/id_ed25519"
-	DefaultContextName = "default"
-)
+const DefaultContextName = "default"
 
 type CLI struct {
 	Config          *config.Config
@@ -83,8 +81,23 @@ func (cli *CLI) ContextOverrideOrCurrent() string {
 	return ""
 }
 
-// DirectConnection returns the connection string if --connect or UNCLOUD_CONNECT was specified.
+func (cli *CLI) Waypost() (dir, entry string) {
+	dir, entry = os.Getenv("UNCLOUD_WAYPOST_DIR"), os.Getenv("UNCLOUD_WAYPOST_ENTRY")
+	if dir != "" || entry != "" || cli.conn != nil || cli.Config == nil {
+		return dir, entry
+	}
+	cfg := cli.Config.Contexts[cli.ContextOverrideOrCurrent()]
+	if cfg == nil || cfg.WaypostDir == "" || len(cfg.Connections) == 0 {
+		return "", ""
+	}
+	return cfg.WaypostDir, cfg.Connections[0].MachineID
+}
+
+// DirectConnection identifies the destination shown when confirming a deployment.
 func (cli *CLI) DirectConnection() string {
+	if _, entry := cli.Waypost(); entry != "" {
+		return "waypost://" + entry
+	}
 	if cli.conn != nil {
 		return cli.conn.String()
 	}
@@ -105,6 +118,10 @@ func (cli *CLI) ConnectCluster(ctx context.Context) (*client.Client, error) {
 // If the CLI has an override context, it is used instead of the current default.
 // Options are useful when using the CLI as a library where you may want to disable visual feedback.
 func (cli *CLI) ConnectClusterWithOptions(ctx context.Context, opts ConnectOptions) (*client.Client, error) {
+	dir, entry := os.Getenv("UNCLOUD_WAYPOST_DIR"), os.Getenv("UNCLOUD_WAYPOST_ENTRY")
+	if dir != "" || entry != "" {
+		return client.Visit(ctx, dir, entry)
+	}
 	if cli.conn != nil {
 		return ConnectCluster(ctx, *cli.conn, opts)
 	}
@@ -152,13 +169,19 @@ func (cli *CLI) ConnectClusterWithOptions(ctx context.Context, opts ConnectOptio
 
 	// Try each connection in order until one succeeds.
 	var lastErr error
-	for _, conn := range cfg.Connections {
-		c, err := ConnectCluster(ctx, conn, opts)
-		if err == nil {
+	for i, conn := range cfg.Connections {
+		var c *client.Client
+		if cfg.WaypostDir != "" {
+			c, lastErr = client.Visit(ctx, cfg.WaypostDir, conn.MachineID)
+			if lastErr == nil {
+				cfg.SetDefaultConnection(i)
+			}
+		} else {
+			c, lastErr = ConnectCluster(ctx, conn, opts)
+		}
+		if lastErr == nil {
 			return c, nil
 		}
-
-		lastErr = err
 	}
 
 	return nil, fmt.Errorf("failed to connect to cluster context '%s': "+
@@ -166,127 +189,190 @@ func (cli *CLI) ConnectClusterWithOptions(ctx context.Context, opts ConnectOptio
 		contextName, len(cfg.Connections), cli.Config.Path(), lastErr)
 }
 
-type InitClusterOptions struct {
+type MachineOptions struct {
 	Context            string
 	MachineName        string
 	Network            netip.Prefix
 	PublicIP           *netip.Addr
 	RemoteMachine      *RemoteMachine
 	SkipInstall        bool
-	Version            string
 	AutoConfirm        bool
 	WireguardEndpoints []*pb.IPPort
 	WireguardMTU       int
 	WireguardPort      int
 }
 
-// InitCluster initialises a new cluster on a remote machine and returns a client to interact with the cluster.
-// The client should be closed after use by the caller.
-func (cli *CLI) InitCluster(ctx context.Context, opts InitClusterOptions) (*client.Client, error) {
-	if opts.RemoteMachine != nil {
-		return cli.initRemoteMachine(ctx, opts)
-	}
-	// TODO: implement local machine initialisation
-	return nil, fmt.Errorf("local machine initialisation is not implemented yet. Please specify a remote machine")
-}
-
-func (cli *CLI) initRemoteMachine(ctx context.Context, opts InitClusterOptions) (*client.Client, error) {
-	contextName, err := cli.newContextName(opts.Context)
-	if err != nil {
-		return nil, err
-	}
-
-	machineClient, err := provisionOrConnectRemoteMachine(ctx, opts.RemoteMachine, opts.SkipInstall, opts.Version)
-	if err != nil {
-		return nil, err
-	}
-	// Ensure machineClient is closed on error.
-	defer func() {
+// EnrollMachine creates a network when Network is set and otherwise extends
+// the current one. Both commands return a direct visit through the new member.
+func (cli *CLI) EnrollMachine(ctx context.Context, opts MachineOptions) (*client.Client, error) {
+	name := cli.ContextOverrideOrCurrent()
+	var members map[string]*pb.MachineInfo
+	var cfg *config.Context
+	var err error
+	if opts.Network.IsValid() {
+		name, err = cli.newContextName(opts.Context)
 		if err != nil {
-			machineClient.Close()
+			return nil, err
 		}
-	}()
-
-	// Check if the machine is already initialised as a cluster member and prompt the user to reset it first.
-	minfo, err := machineClient.Inspect(ctx, &emptypb.Empty{})
-	if err != nil {
-		return nil, fmt.Errorf("inspect machine: %w", err)
-	}
-	if minfo.Id != "" {
-		if !opts.AutoConfirm {
-			if err = promptResetMachine(ctx); err != nil {
-				return nil, err
-			}
+		dir, err := NewOperator(ctx, cli.Config.Path())
+		if err != nil {
+			return nil, err
 		}
-		if err = resetAndWaitMachine(ctx, machineClient.MachineClient); err != nil {
+		cfg = &config.Context{Name: name, WaypostDir: dir, Network: opts.Network.String()}
+	} else {
+		cfg = cli.Config.Contexts[name]
+		if cfg == nil || cfg.WaypostDir == "" {
+			return nil, fmt.Errorf("adding a machine requires an operator context")
+		}
+		opts.Network, err = netip.ParsePrefix(cfg.Network)
+		if err != nil {
+			return nil, fmt.Errorf("read cluster network: %w", err)
+		}
+		members, err = cli.members(ctx)
+		if err != nil {
 			return nil, err
 		}
 	}
-
-	// Check machine meets all necessary system requirements before proceeding.
-	checkResp, err := machineClient.CheckPrerequisites(ctx, &emptypb.Empty{})
-	// TODO(lhf): remove Unimplemented check when v0.9.0 is released.
+	remote, err := provisionOrConnectRemoteMachine(ctx, opts.RemoteMachine, opts.SkipInstall)
 	if err != nil {
-		if status.Convert(err).Code() != codes.Unimplemented {
-			return nil, fmt.Errorf("check machine prerequisites: %w", err)
-		}
-	} else if !checkResp.Satisfied {
-		return nil, fmt.Errorf("machine prerequisites not satisfied: %s", checkResp.Error)
+		return nil, err
 	}
-
-	req := &pb.InitClusterRequest{
-		MachineName:        opts.MachineName,
-		Network:            pb.NewIPPrefix(opts.Network),
-		WireguardEndpoints: opts.WireguardEndpoints,
-		WireguardMtu:       int32(opts.WireguardMTU),
-		WireguardPort:      int32(opts.WireguardPort),
-	}
-	if opts.PublicIP != nil {
-		if opts.PublicIP.IsValid() {
-			req.PublicIpConfig = &pb.InitClusterRequest_PublicIp{PublicIp: pb.NewIP(*opts.PublicIP)}
-		} else {
-			// Invalid or in other words zero IP means to automatically detect the public IP.
-			req.PublicIpConfig = &pb.InitClusterRequest_PublicIpAuto{PublicIpAuto: true}
-		}
-	}
-
-	resp, err := machineClient.InitCluster(ctx, req)
+	defer remote.Close()
+	info, err := Enroll(ctx, cfg.WaypostDir, remote, opts.RemoteMachine.Host, members, opts)
 	if err != nil {
-		return nil, fmt.Errorf("init cluster: %w", err)
+		return nil, err
 	}
-	fmt.Printf("Cluster initialised with machine '%s' and saved as context '%s' in your local config (%s)\n",
-		resp.Machine.Name, contextName, cli.Config.Path())
-	if err = cli.CreateContext(contextName); err != nil {
-		return nil, fmt.Errorf("save cluster context to config: %w", err)
-	}
-	if err = cli.SetCurrentContext(contextName); err != nil {
-		return nil, fmt.Errorf("set current cluster context: %w", err)
-	}
-	fmt.Printf("Current cluster context is now '%s'.\n", contextName)
 
-	// Save the machine's SSH connection details in the context config.
-	connCfg := config.MachineConnection{
-		SSHKeyFile: opts.RemoteMachine.KeyPath,
-		MachineID:  resp.Machine.Id,
+	cfg.Connections = append([]config.MachineConnection{opts.RemoteMachine.connection(info.Id)}, cfg.Connections...)
+	cli.Config.Contexts[name] = cfg
+	if members == nil {
+		cli.Config.CurrentContext = name
 	}
-	if opts.RemoteMachine.UseSSHGo {
-		connCfg.SSHGo = config.NewSSHDestination(
-			opts.RemoteMachine.User,
-			opts.RemoteMachine.Host,
-			opts.RemoteMachine.Port,
-		)
-	} else {
-		connCfg.SSH = config.NewSSHDestination(
-			opts.RemoteMachine.User,
-			opts.RemoteMachine.Host,
-			opts.RemoteMachine.Port,
-		)
-	}
-	cli.Config.Contexts[contextName].Connections = append(cli.Config.Contexts[contextName].Connections, connCfg)
 	if err = cli.Config.Save(); err != nil {
-		return nil, fmt.Errorf("save config: %w", err)
+		return nil, fmt.Errorf("save context after enrolling %s: %w", info.Name, err)
 	}
-	return machineClient, nil
+	fmt.Printf("Machine '%s' joined cluster '%s'.\n", info.Name, name)
+	return client.Visit(ctx, cfg.WaypostDir, info.Id)
+}
+
+// Read allocations from the operator's signed directory. The entry can
+// supply later display names but cannot release a disconnected peer's subnet.
+func (cli *CLI) members(ctx context.Context) (map[string]*pb.MachineInfo, error) {
+	entry, err := cli.ConnectCluster(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer entry.Close()
+	entries := entry.Assignments()
+	if entries == nil {
+		return nil, fmt.Errorf("adding a machine requires an operator context")
+	}
+	members, err := store.DecodeAssignments(entries)
+	if err != nil {
+		return nil, err
+	}
+	current, err := entry.ListMachines(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range current {
+		if signed := members[m.Machine.Id]; signed != nil {
+			signed.Name = m.Machine.Name
+		}
+	}
+	return members, nil
+}
+
+// NewOperator creates the operator's network identity beside the CLI configuration.
+func NewOperator(ctx context.Context, configPath string) (string, error) {
+	parent, err := filepath.Abs(filepath.Dir(configPath))
+	if err != nil {
+		return "", err
+	}
+	if err = os.MkdirAll(parent, 0o700); err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp(parent, "operator-")
+	if err != nil {
+		return "", err
+	}
+	_, err = waypost.Key(ctx, dir)
+	return dir, err
+}
+
+func (r *RemoteMachine) connection(id string) config.MachineConnection {
+	return config.MachineConnection{
+		SSH:        config.NewSSHDestination(r.User, r.Host, r.Port),
+		SSHKeyFile: r.KeyPath,
+		MachineID:  id,
+	}
+}
+
+// Enroll is shared by SSH and ucind. Only the operator chooses assignments.
+func Enroll(ctx context.Context, dir string, remote *client.Client, host string, members map[string]*pb.MachineInfo, opts MachineOptions) (*pb.MachineInfo, error) {
+	prepare := func() (*pb.MachineOffer, error) {
+		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		return remote.PrepareMachine(ctx, &pb.PrepareMachineRequest{
+			WireguardPort: int32(opts.WireguardPort), WireguardEndpoints: opts.WireguardEndpoints,
+			DetectPublicIp: opts.PublicIP != nil && !opts.PublicIP.IsValid(),
+		}, grpc.WaitForReady(true))
+	}
+	offer, err := prepare()
+	if err != nil {
+		return nil, fmt.Errorf("prepare machine: %w", err)
+	}
+	if current := offer.Machine; current.Id != "" {
+		if members[current.Id] != nil {
+			return nil, fmt.Errorf("machine is already a member of this cluster (%s)", current.Name)
+		}
+		if !opts.AutoConfirm {
+			if err := promptResetMachine(ctx); err != nil {
+				return nil, err
+			}
+		}
+		fmt.Println("Resetting the remote machine...")
+		if err := remote.ResetForEnrollment(ctx); err != nil {
+			return nil, fmt.Errorf("reset remote machine: %w", err)
+		}
+		offer, err = prepare()
+		if err != nil {
+			return nil, fmt.Errorf("prepare machine after reset: %w", err)
+		}
+		if offer.Machine.Id != "" {
+			return nil, fmt.Errorf("machine is still configured after reset")
+		}
+	}
+	info := offer.Machine
+	info.Name = opts.MachineName
+	info.Network.WireguardMtu = int32(opts.WireguardMTU)
+	if opts.PublicIP != nil && opts.PublicIP.IsValid() {
+		info.PublicIp = pb.NewIP(*opts.PublicIP)
+	}
+	if err := cluster.Assign(opts.Network, slices.Collect(maps.Values(members)), info); err != nil {
+		return nil, err
+	}
+
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		ep, err := info.Network.Endpoints[0].ToAddrPort()
+		if err != nil {
+			return nil, err
+		}
+		ip = ep.Addr()
+	}
+	assignment, err := proto.Marshal(info)
+	if err != nil {
+		return nil, err
+	}
+	invite, err := waypost.Admit(ctx, dir, info.Id, offer.WaypostKey, netip.AddrPortFrom(ip, 9901).String(), base64.StdEncoding.EncodeToString(assignment))
+	if err != nil {
+		return nil, fmt.Errorf("invite machine %s: %w", info.Name, err)
+	}
+	if _, err := remote.InstallInvitation(ctx, wrapperspb.Bytes(invite)); err != nil {
+		return nil, fmt.Errorf("install invitation on %s: %w", info.Name, err)
+	}
+	return info, nil
 }
 
 // newContextName returns a unique name for a new cluster context. If the provided name is not DefaultContextName,
@@ -315,305 +401,19 @@ func (cli *CLI) newContextName(name string) (string, error) {
 	}
 }
 
-type AddMachineOptions struct {
-	MachineName        string
-	PublicIP           *netip.Addr
-	RemoteMachine      *RemoteMachine
-	SkipInstall        bool
-	Version            string
-	AutoConfirm        bool
-	WireguardEndpoints []*pb.IPPort
-	WireguardMTU       int
-	WireguardPort      int
-}
-
-// AddMachine provisions a remote machine and adds it to the cluster. It returns a cluster client and a machine client.
-// The cluster client is connected to the existing machine in the cluster. It was used to add the new machine to the
-// cluster. The machine client is connected to the new machine and can be used to interact with it.
-// Both client should be closed after use by the caller.
-func (cli *CLI) AddMachine(ctx context.Context, opts AddMachineOptions) (_ *client.Client, _ *client.Client, err error) {
-	contextName := cli.ContextOverrideOrCurrent()
-	c, err := cli.ConnectCluster(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("connect to cluster (context '%s'): %w", contextName, err)
-	}
-	defer func() {
-		if err != nil {
-			c.Close()
-		}
-	}()
-
-	machineClient, err := provisionOrConnectRemoteMachine(ctx, opts.RemoteMachine, opts.SkipInstall, opts.Version)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() {
-		if err != nil {
-			machineClient.Close()
-		}
-	}()
-	// IMPORTANT: 'err' is a named return value so the deferred cleanups above observe it on every error return.
-	// Do not shadow it with ':=' in a nested scope, or the deferred client cleanup would be skipped on error.
-
-	// Check if the machine is already initialised as a cluster member and prompt the user to reset it first.
-	inspectResp, err := machineClient.MachineClient.InspectMachine(ctx, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("inspect machine: %w", err)
-	}
-	minfo := inspectResp.Machines[0].Machine
-	if minfo.Id != "" {
-		// Check if the machine is already a member of this cluster.
-		var machines api.MachineMembersList
-		machines, err = c.ListMachines(ctx, nil)
-		if err != nil {
-			return nil, nil, fmt.Errorf("list cluster machines: %w", err)
-		}
-		if slices.ContainsFunc(machines, func(m *pb.MachineMember) bool {
-			return m.Machine.Id == minfo.Id
-		}) {
-			return nil, nil, fmt.Errorf("machine is already a member of this cluster (%s)", minfo.Name)
-		}
-
-		if !opts.AutoConfirm {
-			if err = promptResetMachine(ctx); err != nil {
-				return nil, nil, err
-			}
-		}
-		if err = resetAndWaitMachine(ctx, machineClient.MachineClient); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	// Check machine meets all necessary system requirements before proceeding.
-	checkResp, err := machineClient.CheckPrerequisites(ctx, &emptypb.Empty{})
-	// TODO(lhf): remove Unimplemented check when v0.9.0 is released.
-	if err != nil {
-		if status.Convert(err).Code() != codes.Unimplemented {
-			return nil, nil, fmt.Errorf("check machine prerequisites: %w", err)
-		}
-	} else if !checkResp.Satisfied {
-		return nil, nil, fmt.Errorf("machine prerequisites not satisfied: %s", checkResp.Error)
-	}
-
-	tokenResp, err := machineClient.Token(ctx, &emptypb.Empty{})
-	if err != nil {
-		return nil, nil, fmt.Errorf("get remote machine token: %w", err)
-	}
-	token, err := machine.ParseToken(tokenResp.Token)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse remote machine token: %w", err)
-	}
-
-	// Register the machine in the cluster using its public key and WireGuard endpoints from the token,
-	// or use the explicitly provided WireGuard endpoints if any.
-	var endpoints []*pb.IPPort
-	if len(opts.WireguardEndpoints) > 0 {
-		endpoints = opts.WireguardEndpoints
-	} else {
-		endpoints = make([]*pb.IPPort, len(token.Endpoints))
-		for i, addrPort := range token.Endpoints {
-			// If a custom WireGuard port is specified, override the port from the token endpoints
-			// since the token was generated before the machine knows its configured port.
-			if opts.WireguardPort != 0 && opts.WireguardPort != network.DefaultWireGuardPort {
-				addrPort = netip.AddrPortFrom(addrPort.Addr(), uint16(opts.WireguardPort))
-			}
-			endpoints[i] = pb.NewIPPort(addrPort)
-		}
-	}
-	// Default the machine name to the machine's hostname when not explicitly provided, ensuring it is
-	// unique within the cluster.
-	machineName := opts.MachineName
-	if machineName == "" {
-		var machines api.MachineMembersList
-		if machines, err = c.ListMachines(ctx, nil); err != nil {
-			return nil, nil, fmt.Errorf("list cluster machines: %w", err)
-		}
-		existing := make([]string, len(machines))
-		for i, m := range machines {
-			existing[i] = m.Machine.Name
-		}
-		if machineName, err = cluster.DefaultMachineName(minfo.Hostname, existing); err != nil {
-			return nil, nil, fmt.Errorf("generate machine name: %w", err)
-		}
-	}
-	addReq := &pb.AddMachineRequest{
-		Name: machineName,
-		Network: &pb.NetworkConfig{
-			Endpoints: endpoints,
-			PublicKey: token.PublicKey,
-		},
-	}
-	if opts.PublicIP != nil {
-		if opts.PublicIP.IsValid() {
-			addReq.PublicIp = pb.NewIP(*opts.PublicIP)
-		} else if token.PublicIP.IsValid() {
-			// Invalid or in other words zero IP means to use an automatically detected public IP from the token.
-			addReq.PublicIp = pb.NewIP(token.PublicIP)
-		}
-	}
-
-	addResp, err := c.AddMachine(ctx, addReq)
-	if err != nil {
-		return nil, nil, fmt.Errorf("add machine to cluster (context '%s'): %w", contextName, err)
-	}
-
-	// Snapshot the cluster store version so the new machine can catch up before participating.
-	var storeVersion api.StoreVersion
-	inspectResp, err = c.MachineClient.InspectMachine(ctx, &emptypb.Empty{})
-	if err != nil {
-		// TODO(lhf): remove Unimplemented check when v0.17.0 is released.
-		if status.Convert(err).Code() != codes.Unimplemented {
-			return nil, nil, fmt.Errorf("inspect current cluster machine: %w", err)
-		}
-	} else {
-		storeVersion = inspectResp.Machines[0].StoreVersion
-	}
-
-	// Get the most up-to-date list of other machines in the cluster to include them in the join request.
-	machines, err := c.ListMachines(ctx, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("list cluster machines: %w", err)
-	}
-	otherMachines := make([]*pb.MachineInfo, 0, len(machines)-1)
-	for _, m := range machines {
-		if m.Machine.Id != addResp.Machine.Id {
-			otherMachines = append(otherMachines, m.Machine)
-		}
-	}
-
-	// Configure the remote machine to join the cluster.
-	joinReq := &pb.JoinClusterRequest{
-		Machine:         addResp.Machine,
-		OtherMachines:   otherMachines,
-		MinStoreVersion: storeVersion,
-		WireguardMtu:    int32(opts.WireguardMTU),
-		WireguardPort:   int32(opts.WireguardPort),
-	}
-	if _, err = machineClient.JoinCluster(ctx, joinReq); err != nil {
-		return nil, nil, fmt.Errorf("join cluster: %w", err)
-	}
-
-	// TODO: fix empty context name when using the current context (contextName == "").
-	fmt.Printf("Machine '%s' added to the cluster (context '%s').\n", addResp.Machine.Name, contextName)
-
-	// Save the machine's SSH connection details in the context config.
-	connCfg := config.MachineConnection{
-		SSHKeyFile: opts.RemoteMachine.KeyPath,
-		MachineID:  addResp.Machine.Id,
-	}
-	if opts.RemoteMachine.UseSSHGo {
-		connCfg.SSHGo = config.NewSSHDestination(
-			opts.RemoteMachine.User,
-			opts.RemoteMachine.Host,
-			opts.RemoteMachine.Port,
-		)
-	} else {
-		connCfg.SSH = config.NewSSHDestination(
-			opts.RemoteMachine.User,
-			opts.RemoteMachine.Host,
-			opts.RemoteMachine.Port,
-		)
-	}
-	cli.Config.Contexts[contextName].Connections = append(cli.Config.Contexts[contextName].Connections, connCfg)
-	if err = cli.Config.Save(); err != nil {
-		return nil, nil, fmt.Errorf("save config: %w", err)
-	}
-
-	return c, machineClient, nil
-}
-
 // provisionOrConnectRemoteMachine installs the Uncloud daemon and dependencies on the remote machine over SSH and
 // returns a machine API client to interact with the machine. The client should be closed after use by the caller.
-// The version parameter specifies the version of the Uncloud daemon to install. If empty, the latest version is used.
 // If skipInstall is true, the installation step is skipped, and it is assumed that the Uncloud daemon and dependencies
 // are already installed and running.
-// The remoteMachine.SSHKeyPath could be updated to the default SSH key path if it is not set and the SSH agent
-// authentication fails.
 func provisionOrConnectRemoteMachine(
-	ctx context.Context, remoteMachine *RemoteMachine, skipInstall bool, version string,
+	ctx context.Context, remoteMachine *RemoteMachine, skipInstall bool,
 ) (*client.Client, error) {
-	// Use Go's built-in SSH library.
-	if remoteMachine.UseSSHGo {
-		sshClient, err := sshexec.Connect(
-			remoteMachine.User, remoteMachine.Host, remoteMachine.Port, remoteMachine.KeyPath,
-		)
-		// If the SSH connection using SSH agent fails and no key path is provided, try to use the default SSH key.
-		if err != nil && remoteMachine.KeyPath == "" {
-			remoteMachine.KeyPath = DefaultSSHKeyPath
-			sshClient, err = sshexec.Connect(
-				remoteMachine.User, remoteMachine.Host, remoteMachine.Port, remoteMachine.KeyPath,
-			)
-		}
-		if err != nil {
-			return nil, fmt.Errorf(
-				"SSH login to remote machine %s: %w",
-				config.NewSSHDestination(remoteMachine.User, remoteMachine.Host, remoteMachine.Port), err,
-			)
-		}
-
-		if !skipInstall {
-			// Provision the remote machine by installing the Uncloud daemon and dependencies over SSH.
-			exec := sshexec.NewRemote(sshClient)
-			if err = provisionMachine(ctx, exec, version); err != nil {
-				return nil, fmt.Errorf("provision machine: %w", err)
-			}
-		}
-
-		var machineClient *client.Client
-		if remoteMachine.User == "root" || skipInstall {
-			// Create a machine API client over the established SSH connection to the remote machine.
-			machineClient, err = client.New(ctx, connector.NewSSHConnectorFromClient(sshClient))
-		} else {
-			// Since the user is not root, we need to establish a new SSH connection to make the user's addition
-			// to the uncloud group effective, thus allowing access to the Uncloud daemon Unix socket.
-			sshConfig := &connector.SSHConnectorConfig{
-				User:    remoteMachine.User,
-				Host:    remoteMachine.Host,
-				Port:    remoteMachine.Port,
-				KeyPath: remoteMachine.KeyPath,
-			}
-			machineClient, err = client.New(ctx, connector.NewSSHConnector(sshConfig))
-		}
-		if err != nil {
-			return nil, fmt.Errorf("connect to remote machine: %w", err)
-		}
-		return machineClient, nil
-	}
-
-	// Use the system 'ssh' command (default).
-	sshConfig := &connector.SSHConnectorConfig{
-		User:    remoteMachine.User,
-		Host:    remoteMachine.Host,
-		Port:    remoteMachine.Port,
-		KeyPath: remoteMachine.KeyPath,
-	}
-	conn := connector.NewSSHCLIConnector(sshConfig)
-
 	if !skipInstall {
-		exec := sshexec.NewSSHCLIRemote(
-			remoteMachine.User,
-			remoteMachine.Host,
-			remoteMachine.Port,
-			remoteMachine.KeyPath,
-		)
-		if err := provisionMachine(ctx, exec, version); err != nil {
+		if err := provisionMachine(ctx, remoteMachine); err != nil {
 			return nil, fmt.Errorf("provision machine: %w", err)
 		}
-
-		if remoteMachine.User != rootUser {
-			// provisionMachine has just added the user to the uncloud group. Any SSH ControlMaster left over from
-			// a previous uc invocation (e.g. a failed uc command against the uninitialised machine) still holds
-			// the old user groups and would deny access to /run/uncloud/api/uncloud.sock. Close the current session
-			// if it exists so the next session picks up the new groups.
-			conn.CloseControlMaster(ctx)
-		}
 	}
-
-	machineClient, err := client.New(ctx, conn)
-	if err != nil {
-		return nil, fmt.Errorf("connect to remote machine: %w", err)
-	}
-	return machineClient, nil
+	return connector.FreshSSH(remoteMachine.SSHConnectorConfig)
 }
 
 // SetClusterContextIfUnset sets the cluster context override only if no --context flag was used

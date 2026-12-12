@@ -14,7 +14,7 @@ type MachineConnection struct {
 	SSH SSHDestination `yaml:"ssh,omitempty"`
 	// SSHCLI is a backward-compatible alias for SSH.
 	SSHCLI SSHDestination `yaml:"ssh_cli,omitempty"`
-	// SSHGo uses Go's built-in SSH library to connect.
+	// SSHGo is a backward-compatible alias for SSH.
 	SSHGo      SSHDestination `yaml:"ssh_go,omitempty"`
 	SSHKeyFile string         `yaml:"ssh_key_file,omitempty"`
 	// TCP is the address and port of the machine's API server.
@@ -71,6 +71,16 @@ func (c *MachineConnection) Validate() error {
 // SSHDestination represents an SSH destination string in the canonical form of "user@host:port".
 // Empty user or port components are omitted.
 type SSHDestination string
+
+// SSHAddress accepts older scheme names used by scripts and direct connections.
+func SSHAddress(address string) SSHDestination {
+	for _, prefix := range []string{"ssh://", "ssh+cli://", "ssh+go://"} {
+		if dest, ok := strings.CutPrefix(address, prefix); ok {
+			return SSHDestination(dest)
+		}
+	}
+	return SSHDestination(address)
+}
 
 // NewSSHDestination constructs an SSHDestination from user, host, and port components.
 // If user is empty, it is omitted.

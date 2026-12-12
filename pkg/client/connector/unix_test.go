@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psviderski/uncloud/api/pb"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestUnixConnectorReconnectsAfterSocketReplacement(t *testing.T) {
@@ -24,13 +24,13 @@ func TestUnixConnectorReconnectsAfterSocketReplacement(t *testing.T) {
 		require.NoError(t, os.RemoveAll(dir))
 	})
 	socketPath := filepath.Join(dir, "uncloud.sock")
-	conn, err := NewUnixConnector(socketPath).Connect(context.Background())
+	conn, err := Unix(socketPath)
 	require.NoError(t, err, "creating a gRPC channel must not require the socket to exist")
 	t.Cleanup(func() {
 		require.NoError(t, conn.Close())
 	})
 
-	client := healthpb.NewHealthClient(conn)
+	client := conn.ObservationsClient
 	first := startHealthServer(t, socketPath)
 	requireHealthCheck(t, client)
 
@@ -41,16 +41,22 @@ func TestUnixConnectorReconnectsAfterSocketReplacement(t *testing.T) {
 	requireHealthCheck(t, client)
 }
 
+type localMachine struct {
+	pb.UnimplementedObservationsServer
+}
+
+func (localMachine) InspectMachine(context.Context, *emptypb.Empty) (*pb.InspectMachineResponse, error) {
+	return &pb.InspectMachineResponse{Machine: &pb.MachineInfo{Id: "local"}}, nil
+}
+
 func startHealthServer(t *testing.T, socketPath string) *grpc.Server {
 	t.Helper()
 
 	listener, err := net.Listen("unix", socketPath)
 	require.NoError(t, err)
 
-	healthServer := health.NewServer()
-	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	server := grpc.NewServer()
-	healthpb.RegisterHealthServer(server, healthServer)
+	pb.RegisterObservationsServer(server, localMachine{})
 
 	go func() {
 		_ = server.Serve(listener)
@@ -59,14 +65,14 @@ func startHealthServer(t *testing.T, socketPath string) *grpc.Server {
 	return server
 }
 
-func requireHealthCheck(t *testing.T, client healthpb.HealthClient) {
+func requireHealthCheck(t *testing.T, client pb.ObservationsClient) {
 	t.Helper()
 
 	require.Eventually(t, func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 
-		resp, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
-		return err == nil && resp.Status == healthpb.HealthCheckResponse_SERVING
+		resp, err := client.InspectMachine(ctx, &emptypb.Empty{})
+		return err == nil && resp.Machine.Id == "local"
 	}, 15*time.Second, 100*time.Millisecond)
 }
