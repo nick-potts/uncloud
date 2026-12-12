@@ -1,18 +1,12 @@
 package dns
 
 import (
-	"context"
-	"errors"
 	"fmt"
 
-	"github.com/miekg/dns"
-	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/tui"
-	"github.com/psviderski/uncloud/internal/grpcversion"
+	"github.com/psviderski/uncloud/internal/dns"
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func NewSetCommand() *cobra.Command {
@@ -29,37 +23,19 @@ func NewSetCommand() *cobra.Command {
 		Example: "  uc dns set apps.example.com\n  uc dns set \"\"",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
-			return set(cmd.Context(), uncli, args[0])
+			return set(uncli, args[0])
 		},
 	}
 
 	return cmd
 }
 
-func set(ctx context.Context, uncli *cli.CLI, name string) error {
-	if name != "" {
-		if labels, ok := dns.IsDomainName(name); !ok || labels < 2 {
-			return fmt.Errorf("invalid cluster domain %q: must be a valid domain name with at least two labels", name)
-		}
-	}
+func set(uncli *cli.CLI, name string) error {
+	dir, _ := uncli.Waypost()
 	tui.PrintWarning("Setting an externally managed cluster domain is experimental.")
-
-	clusterClient, err := uncli.ConnectCluster(ctx)
-	if err != nil {
-		return fmt.Errorf("connect to cluster: %w", err)
+	if err := dns.Set(dir, name); err != nil {
+		return err
 	}
-	defer clusterClient.Close()
-
-	ctx = grpcversion.WithMinServerVersion(ctx, "0.21.0")
-	_, err = clusterClient.SetDomain(ctx, &pb.SetDomainRequest{Name: name})
-	if err != nil {
-		if status.Convert(err).Code() == codes.AlreadyExists {
-			return errors.New("cluster domain already configured, unset it with 'uc dns set \"\"' or " +
-				"release a reservation with 'uc dns release' first")
-		}
-		return fmt.Errorf("set cluster domain: %w", err)
-	}
-
 	if name == "" {
 		fmt.Println("Unset cluster domain. External DNS records have not been changed.")
 		return nil

@@ -5,14 +5,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/cmd/uc/caddy"
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/pkg/api"
-	"github.com/psviderski/uncloud/pkg/client"
 	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const DefaultUncloudDNSAPIEndpoint = "https://dns.uncloud.run/v1"
@@ -46,26 +42,18 @@ func reserve(ctx context.Context, uncli *cli.CLI, opts reserveOptions) error {
 	}
 	defer clusterClient.Close()
 
-	domain, err := clusterClient.ReserveDomain(ctx, &pb.ReserveDomainRequest{Endpoint: opts.endpoint})
+	domain, err := clusterClient.ReserveDomain(ctx, opts.endpoint)
 	if err != nil {
-		if status.Convert(err).Code() == codes.AlreadyExists {
-			return errors.New("cluster domain already configured, unset it with 'uc dns set \"\"' " +
-				"or release a reservation with 'uc dns release' first")
-		}
 		return err
 	}
 
-	fmt.Printf("Reserved cluster domain: %s\n", domain.Name)
+	fmt.Printf("Reserved cluster domain: %s\n", domain)
 
-	// Update cluster domain records in Uncloud DNS to point to machines running caddy service if it has been deployed.
-	if _, err = clusterClient.InspectService(ctx, client.CaddyServiceName); err != nil {
-		if errors.Is(err, api.ErrNotFound) {
-			fmt.Println("Deploy the Caddy reverse proxy service ('uc caddy deploy') to enable internet access " +
-				"to your services via the reserved or your custom domain.")
-			return nil
-		}
-		return fmt.Errorf("inspect caddy service: %w", err)
+	err = caddy.UpdateDomainRecords(ctx, clusterClient, uncli.ProgressOut())
+	if errors.Is(err, api.ErrNotFound) {
+		fmt.Println("Deploy the Caddy reverse proxy service ('uc caddy deploy') to enable internet access " +
+			"to your services via the reserved or your custom domain.")
+		return nil
 	}
-
-	return caddy.UpdateDomainRecords(ctx, clusterClient, uncli.ProgressOut())
+	return err
 }
