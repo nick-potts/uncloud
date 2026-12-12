@@ -10,7 +10,6 @@ import (
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/spf13/cobra"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func NewRTTCommand() *cobra.Command {
@@ -19,10 +18,7 @@ func NewRTTCommand() *cobra.Command {
 		Short: "Show round-trip times between machines.",
 		Long: `Show round-trip times between machines.
 
-Round-trip time statistics are collected from the Corrosion gossip protocol
-and represent the median of recent RTT samples between each pair of machines
-in the cluster. The values shown include the median RTT and standard deviation
-for each machine-to-machine connection.`,
+Show the current estimate for each connected Iroh path.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
 			return rtt(cmd.Context(), uncli)
@@ -38,47 +34,31 @@ func rtt(ctx context.Context, uncli *cli.CLI) error {
 	}
 	defer client.Close()
 
-	// Setup context to proxy request to all machines.
-	ctx = client.ProxyMachinesContext(ctx, nil)
-
-	resp, err := client.MachineClient.InspectMachine(ctx, &emptypb.Empty{})
+	resp, err := client.InspectMachines(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("inspect machines: %w", err)
 	}
 
-	// Map machine IDs to names for display from the response.
 	machineNames := make(map[string]string)
-	for _, m := range resp.Machines {
-		// NOTE: Metadata should never be nil in practice. This is legacy fallback that will be removed.
-		if m.Metadata == nil {
-			tui.PrintWarning("metadata is missing in response from unknown server")
-			continue
+	for _, r := range resp {
+		machineNames[r.Machine.Id] = r.Machine.Name
+		if r.Err != nil {
+			tui.PrintWarning(fmt.Sprintf("failed to inspect machine '%s': %s", r.Machine.Name, r.Err))
 		}
-		if err := m.Metadata.Err(); err != nil {
-			tui.PrintWarning(fmt.Sprintf("failed to inspect machine '%s': %s", m.Metadata.MachineName, err))
-			continue
-		}
-		if m.Machine == nil {
-			continue
-		}
-		machineNames[m.Machine.Id] = m.Machine.Name
 	}
 
 	type row struct {
 		machine string
 		peer    string
-		median  time.Duration
-		stdDev  time.Duration
+		rtt     time.Duration
 	}
 	var rows []row
 
-	for _, m := range resp.Machines {
-		// Unlikely to occur, but might be a possible edge case when
-		// a machine is still initializing. So just to be safe.
-		if m.Machine == nil || m.Rtts == nil {
+	for _, m := range resp {
+		if m.Err != nil {
 			continue
 		}
-		for peerID, stats := range m.Rtts {
+		for peerID, stats := range m.Value.Rtts {
 			peerName := peerID
 			if name, ok := machineNames[peerID]; ok {
 				peerName = name
@@ -86,8 +66,7 @@ func rtt(ctx context.Context, uncli *cli.CLI) error {
 			rows = append(rows, row{
 				machine: m.Machine.Name,
 				peer:    peerName,
-				median:  stats.Median.AsDuration(),
-				stdDev:  stats.StdDev.AsDuration(),
+				rtt:     stats.AsDuration(),
 			})
 		}
 	}
@@ -102,17 +81,12 @@ func rtt(ctx context.Context, uncli *cli.CLI) error {
 
 	// Print table.
 	t := tui.NewTable()
-	t.Headers("MACHINE", "PEER", "MEDIAN", "STDDEV")
+	t.Headers("MACHINE", "PEER", "IROH RTT")
 
 	for _, r := range rows {
-		t.Row(r.machine, r.peer, tui.FormatRTT(r.median), formatRTTStdDev(r.stdDev))
+		t.Row(r.machine, r.peer, tui.FormatRTT(r.rtt))
 	}
 
 	lipgloss.Println(t)
 	return nil
-}
-
-// formatRTTStdDev formats a round-trip time standard deviation with one decimal place, e.g. "±19.4ms".
-func formatRTTStdDev(d time.Duration) string {
-	return fmt.Sprintf("±%.1fms", float64(d)/float64(time.Millisecond))
 }

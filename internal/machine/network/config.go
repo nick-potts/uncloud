@@ -14,7 +14,7 @@ type Config struct {
 	// in the subnet. Other IP addresses are allocated to containers running on the machine.
 	Subnet netip.Prefix
 	// ManagementIP is the IPv6 address assigned to the machine within the WireGuard network. This address is used
-	// for cluster management traffic, such as gRPC communication with the machine API server and Corrosion gossip.
+	// for cluster management traffic, such as gRPC communication with the machine API server.
 	ManagementIP netip.Addr
 	// WireGuardPort is the UDP port WireGuard listens on. Zero means the default port (51820).
 	WireGuardPort int `json:",omitempty"`
@@ -30,7 +30,7 @@ type Config struct {
 type PeerConfig struct {
 	Subnet *netip.Prefix `json:",omitempty"`
 	// ManagementIP is the IPv6 address assigned to the peer within the WireGuard network. This address is used
-	// for cluster management traffic, such as gRPC communication with the machine API server and Corrosion gossip.
+	// for cluster management traffic, such as gRPC communication with the machine API server.
 	ManagementIP netip.Addr
 	Endpoint     *netip.AddrPort  `json:",omitempty"`
 	AllEndpoints []netip.AddrPort `json:",omitempty"`

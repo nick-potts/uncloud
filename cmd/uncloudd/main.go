@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -30,6 +31,9 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !cmd.Flags().Changed("data-dir") || dataDir == "" || dataDir == machine.DefaultDataDir {
+				return fmt.Errorf("Waypost needs a separate --data-dir. In-place upgrades are unsupported")
+			}
 			d, err := daemon.New(dataDir)
 			if err != nil {
 				return err

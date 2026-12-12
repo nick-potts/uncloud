@@ -4,16 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"strings"
-	"time"
 
 	"github.com/docker/compose/v2/pkg/progress"
-	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/cmd/uc/caddy"
 	"github.com/psviderski/uncloud/cmd/uc/dns"
 	"github.com/psviderski/uncloud/internal/cli"
-	"github.com/psviderski/uncloud/internal/cli/config"
-	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/psviderski/uncloud/internal/machine/cluster"
 	"github.com/psviderski/uncloud/internal/machine/network"
 	"github.com/psviderski/uncloud/pkg/client"
@@ -30,7 +25,6 @@ type initOptions struct {
 	noInstall   bool
 	publicIP    string
 	sshKey      string
-	version     string
 	wgEndpoints []string
 	wgPort      int
 	wgMTU       int
@@ -45,12 +39,10 @@ func NewInitCommand() *cobra.Command {
 		Long: `Initialise a new cluster by setting up a remote machine as the first member.
 This command creates a new context in your Uncloud config to manage the cluster.
 
-By default, it installs Docker and the Uncloud daemon on the machine over SSH unless --no-install
-is specified, which assumes they are already installed and running.
+Use a disposable Linux host matching this kit. By default, uc installs Docker and copies
+uncloudd and post from beside uc over SSH. Use --no-install for a prepared host.
 
-Connection methods:
-  [ssh://]user@host   - Use system 'ssh' command with full SSH config support (default, no prefix required)
-  ssh+go://user@host  - Use Go's built-in SSH library`,
+Use [ssh://]user@host[:port]. The ssh+go:// and ssh+cli:// aliases also use the system ssh command.`,
 		Example: `  # Initialise a new cluster with default settings.
   uc machine init root@<your-server-ip>
 
@@ -67,7 +59,6 @@ Connection methods:
 		Args: cobra.MaximumNArgs(1),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			cli.BindEnvToFlag(cmd, "yes", "UNCLOUD_AUTO_CONFIRM")
-			cli.BindEnvToFlag(cmd, "version", "UNCLOUD_DAEMON_VERSION")
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -75,23 +66,10 @@ Connection methods:
 
 			var remoteMachine *cli.RemoteMachine
 			if len(args) > 0 {
-				// Determine connection mode and strip scheme.
-				destination := args[0]
-				useSSHGo := strings.HasPrefix(destination, "ssh+go://")
-				destination = strings.TrimPrefix(destination, "ssh+go://")
-				destination = strings.TrimPrefix(destination, "ssh+cli://")
-				destination = strings.TrimPrefix(destination, "ssh://")
-
-				user, host, port, err := config.SSHDestination(destination).Parse()
+				var err error
+				remoteMachine, err = cli.ParseRemoteMachine(args[0], opts.sshKey)
 				if err != nil {
-					return fmt.Errorf("parse remote machine: %w", err)
-				}
-				remoteMachine = &cli.RemoteMachine{
-					User:     user,
-					Host:     host,
-					Port:     port,
-					KeyPath:  opts.sshKey,
-					UseSSHGo: useSSHGo,
+					return err
 				}
 			}
 
@@ -123,8 +101,7 @@ Connection methods:
 	)
 	cmd.Flags().BoolVar(
 		&opts.noInstall, "no-install", false,
-		"Skip installation of Docker and the Uncloud daemon on the machine. "+
-			"Assumes they're already installed and running.",
+		"Use the running daemon and its installed dependencies.",
 	)
 	cmd.Flags().StringVar(
 		&opts.publicIP, "public-ip", "auto",
@@ -133,12 +110,7 @@ Connection methods:
 	)
 	cmd.Flags().StringVarP(
 		&opts.sshKey, "ssh-key", "i", "",
-		fmt.Sprintf("Path to SSH private key for remote login (if not already added to SSH agent). (default %q)",
-			cli.DefaultSSHKeyPath),
-	)
-	cmd.Flags().StringVar(
-		&opts.version, "version", "latest",
-		"Version of the Uncloud daemon to install on the machine. [$UNCLOUD_DAEMON_VERSION]",
+		"Path to SSH private key for remote login. Defaults to your SSH configuration.",
 	)
 	cmd.Flags().StringSliceVar(
 		&opts.wgEndpoints, "wg-endpoint", nil,
@@ -200,14 +172,13 @@ func initCluster(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteM
 		return fmt.Errorf("invalid WireGuard MTU %d: must be 0 (auto-detect) or between %d and 65535",
 			opts.wgMTU, network.MinWireGuardMTU)
 	}
-	initOpts := cli.InitClusterOptions{
+	initOpts := cli.MachineOptions{
 		Context:       opts.context,
 		MachineName:   opts.name,
 		Network:       netPrefix,
 		PublicIP:      publicIP,
 		RemoteMachine: remoteMachine,
 		SkipInstall:   opts.noInstall,
-		Version:       opts.version,
 		WireguardMTU:  opts.wgMTU,
 		WireguardPort: opts.wgPort,
 		AutoConfirm:   opts.yes,
@@ -221,22 +192,11 @@ func initCluster(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteM
 		initOpts.WireguardEndpoints = endpoints
 	}
 
-	clusterClient, err := uncli.InitCluster(ctx, initOpts)
+	clusterClient, err := uncli.EnrollMachine(ctx, initOpts)
 	if err != nil {
 		return err
 	}
 	defer clusterClient.Close()
-
-	// Since the cluster API needs a few moments to become ready after cluster initialisation,
-	// we keep the user informed during this wait. We wait here even if no Caddy or DNS is requested
-	// as the cluster needs to be ready so that commands such as 'uc machine ls' work immediately after init.
-	err = tui.RunSpinner(ctx, "Waiting for the cluster to be ready...", func(ctx context.Context) error {
-		return clusterClient.WaitClusterReady(ctx, 1*time.Minute)
-	})
-	if err != nil {
-		return fmt.Errorf("wait for cluster to be ready: %w", err)
-	}
-	fmt.Println("Cluster is ready.")
 
 	if opts.noCaddy && opts.noDNS {
 		return nil
@@ -245,25 +205,25 @@ func initCluster(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteM
 	fmt.Println()
 
 	if !opts.noDNS {
-		domain, err := clusterClient.ReserveDomain(ctx, &pb.ReserveDomainRequest{Endpoint: opts.dnsEndpoint})
+		domain, err := clusterClient.ReserveDomain(ctx, opts.dnsEndpoint)
 		if err != nil {
 			return fmt.Errorf("reserve cluster domain in Uncloud DNS: %w", err)
 		}
-		fmt.Printf("Reserved cluster domain: %s\n", domain.Name)
+		fmt.Printf("Reserved cluster domain: %s\n", domain)
 	}
 
 	if !opts.noCaddy {
-		d, err := clusterClient.Caddy.NewDeployment(ctx, client.CaddyDeploymentOptions{})
+		spec, err := client.CaddyDeploymentOptions{}.ServiceSpec()
 		if err != nil {
 			return fmt.Errorf("create caddy deployment: %w", err)
 		}
 
 		err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
-			if _, err = d.Run(ctx); err != nil {
+			if err := clusterClient.DeployService(ctx, spec); err != nil {
 				return fmt.Errorf("deploy caddy: %w", err)
 			}
 			return nil
-		}, uncli.ProgressOut(), fmt.Sprintf("Deploying service %s", d.Spec.Name))
+		}, uncli.ProgressOut(), fmt.Sprintf("Deploying service %s", spec.Name))
 		if err != nil {
 			return err
 		}

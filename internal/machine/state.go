@@ -9,8 +9,6 @@ import (
 	"sync"
 
 	"github.com/psviderski/uncloud/internal/machine/network"
-	"github.com/psviderski/uncloud/internal/secret"
-	"github.com/psviderski/uncloud/pkg/api"
 )
 
 const (
@@ -29,13 +27,6 @@ type State struct {
 	Network *network.Config
 	// PublicIP is this machine's advertised public IP for ingress. Zero value if unset.
 	PublicIP netip.Addr `json:",omitempty"`
-	// MinStoreVersion is the cluster store version this machine must reach before participating.
-	// Per-actor vector (Corrosion actor UUID → max processed db_version) captured from an existing
-	// member at join time. Cleared once reached.
-	MinStoreVersion api.StoreVersion `json:",omitempty"`
-	// CorrosionAPIToken authenticates requests to the local Corrosion API.
-	CorrosionAPIToken secret.Secret `json:",omitempty"`
-
 	// path is the file path config is read from and saved to.
 	path string
 	// mu protects the state from concurrent reads and writes.

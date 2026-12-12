@@ -10,16 +10,15 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestInitCluster_InvalidMachineName(t *testing.T) {
+func TestAssignment_InvalidMachineName(t *testing.T) {
 	t.Parallel()
 
 	for _, name := range []string{"VPS1", "rr", "nearest", "c337f00600de51ef4375c9a9a267dba5"} {
 		// Invalid names must be rejected before initializing cluster state.
 		m := &Machine{state: &State{}}
 
-		resp, err := m.InitCluster(context.Background(), &pb.InitClusterRequest{MachineName: name})
-		require.Nil(t, resp)
-		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		err := m.applyAssignment(&pb.MachineInfo{Name: name})
+		require.Empty(t, m.state.ID)
 		require.ErrorContains(t, err, "invalid machine name")
 	}
 }

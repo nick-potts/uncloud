@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2/tree"
 	"github.com/docker/compose/v2/pkg/progress"
 	"github.com/docker/docker/api/types/container"
+	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/completion"
@@ -56,12 +57,15 @@ func NewRmCommand() *cobra.Command {
 }
 
 func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOptions) error {
-	// TODO: automatically choose a connection to the machine that is not being removed.
 	client, err := uncli.ConnectCluster(ctx)
 	if err != nil {
 		return fmt.Errorf("connect to cluster: %w", err)
 	}
-	defer client.Close()
+	defer func() {
+		if client != nil {
+			client.Close()
+		}
+	}()
 
 	// Verify the machine exists in the cluster.
 	member, err := client.InspectMachine(ctx, nameOrID)
@@ -70,28 +74,27 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 	}
 	m := member.Machine
 
-	// Create a proxy context for the machine being removed.
 	// This is used for calls that need to run directly on that machine.
-	rmCtx := client.ProxySingleMachineContext(ctx, m.Id)
+	rmCtx := client.MachineContext(ctx, m.Id)
 
-	// Verify if the machine being removed is the proxy machine we're connected to.
-	proxyMachine, err := client.MachineClient.Inspect(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("inspect proxy machine: %w", err)
+	dir, entry := uncli.Waypost()
+	if dir == "" {
+		return fmt.Errorf("removing a member requires the operator directory")
 	}
-	if proxyMachine.Id == m.Id {
+	if entry == m.Id {
 		allMachines, err := client.ListMachines(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("list machines: %w", err)
 		}
-		if len(allMachines) > 1 {
-			return fmt.Errorf("cannot remove the machine you are currently connected to. "+
-				"Please connect to another machine in the cluster and try again. "+
-				"Change the default connection for the current cluster using 'uc ctx conn' or "+
-				"manually update 'connections' in your Uncloud config (%s). "+
-				"For more information on connecting to a cluster, see "+
-				"https://uncloud.run/docs/concepts/clusters/connecting/", uncli.Config.Path())
-			// It's ok to remove the proxy machine if it's the last one in the cluster.
+		entry = ""
+		for _, other := range allMachines {
+			if other.Machine.Id != m.Id && other.State == pb.MachineMember_UP {
+				entry = other.Machine.Id
+				break
+			}
+		}
+		if len(allMachines) > 1 && (dir == "" || entry == "") {
+			return fmt.Errorf("connect through another machine before removing %q", m.Name)
 		}
 	}
 
@@ -103,11 +106,10 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 	reachable := false
 	if reset {
 		// Check if the machine is up and has service containers.
-		listOpts := container.ListOptions{All: true}
-		machineContainers, err := client.Docker.ListServiceContainers(rmCtx, "", listOpts)
+		machineContainers, err := client.Docker.ListServiceContainers(rmCtx)
 		if err == nil {
 			reachable = true
-			containers = machineContainers[0].Containers
+			containers = slices.DeleteFunc(machineContainers, api.ServiceContainer.IsHook)
 			if len(containers) > 0 {
 				plural := ""
 				if len(containers) > 1 {
@@ -142,7 +144,7 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 
 	if reset && len(containers) > 0 {
 		err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
-			return removeContainers(ctx, client, containers)
+			return removeContainers(ctx, client, m, containers)
 		}, uncli.ProgressOut(), "Removing containers")
 		if err != nil {
 			return fmt.Errorf("remove containers: %w", err)
@@ -161,8 +163,17 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 		}
 	}
 
-	if _, err = client.RemoveMachine(ctx, &pb.RemoveMachineRequest{Id: m.Id}); err != nil {
-		return fmt.Errorf("remove machine from cluster: %w", err)
+	client.Close()
+	client = nil
+	if _, err := waypost.Remove(ctx, dir, m.Id); err != nil {
+		return fmt.Errorf("remove machine from invitation: %w", err)
+	}
+	if entry != "" {
+		visit, err := waypost.Visit(ctx, dir, entry)
+		if err != nil {
+			return fmt.Errorf("publish removal through %s: %w", entry, err)
+		}
+		visit.Close()
 	}
 	fmt.Printf("Machine '%s' removed from the cluster.\n", m.Name)
 
@@ -173,6 +184,12 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 			for i, c := range context.Connections {
 				if c.MachineID == m.Id {
 					context.Connections = slices.Delete(context.Connections, i, i+1)
+					break
+				}
+			}
+			for i, c := range context.Connections {
+				if c.MachineID == entry {
+					context.SetDefaultConnection(i)
 					break
 				}
 			}
@@ -230,44 +247,20 @@ func formatContainerTree(containers []api.ServiceContainer) string {
 }
 
 // removeContainers removes the given service containers from the machine.
-func removeContainers(ctx context.Context, client api.Client, containers []api.ServiceContainer) error {
-	if len(containers) == 0 {
-		return nil
-	}
-
-	wg := sync.WaitGroup{}
-	errCh := make(chan error)
-
-	for _, ctr := range containers {
-		wg.Add(1)
-		go func(c api.ServiceContainer) {
-			defer wg.Done()
-
-			// Gracefully stop the container before removing it.
-			err := client.StopContainer(ctx, c.ServiceID(), c.ID, container.StopOptions{})
-			if err != nil && !errors.Is(err, api.ErrNotFound) {
-				errCh <- fmt.Errorf("stop container '%s': %w", c.ID, err)
+func removeContainers(ctx context.Context, client api.ContainerClient, machine *pb.MachineInfo, containers []api.ServiceContainer) error {
+	errs := make([]error, len(containers))
+	var wg sync.WaitGroup
+	for i, c := range containers {
+		wg.Go(func() {
+			owner := client.OnMachine(machine.Id, machine.Name, c.ServiceName())
+			if err := owner.StopContainer(ctx, c.ID, container.StopOptions{}); err != nil && !errors.Is(err, api.ErrNotFound) {
+				errs[i] = fmt.Errorf("stop container '%s': %w", c.ID, err)
 			}
-
-			err = client.RemoveContainer(ctx, c.ServiceID(), c.ID, container.RemoveOptions{
-				// Remove anonymous volumes created by the container.
-				RemoveVolumes: true,
-			})
-			if err != nil && !errors.Is(err, api.ErrNotFound) {
-				errCh <- fmt.Errorf("remove container '%s': %w", c.ID, err)
+			if err := owner.RemoveContainer(ctx, c.ID, container.RemoveOptions{RemoveVolumes: true}); err != nil && !errors.Is(err, api.ErrNotFound) {
+				errs[i] = errors.Join(errs[i], fmt.Errorf("remove container '%s': %w", c.ID, err))
 			}
-		}(ctr)
+		})
 	}
-
-	go func() {
-		wg.Wait()
-		close(errCh)
-	}()
-
-	var err error
-	for e := range errCh {
-		err = errors.Join(err, e)
-	}
-
-	return err
+	wg.Wait()
+	return errors.Join(errs...)
 }
