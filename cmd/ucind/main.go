@@ -38,9 +38,8 @@ func main() {
 				}
 				configPath = strings.Replace(configPath, "~", home, 1)
 			}
-			configUpdater := ucind.NewConfigUpdater(configPath)
 
-			p := ucind.NewProvisioner(cli, configUpdater)
+			p := ucind.NewProvisioner(cli, configPath)
 			// Persist the provisioner in the context so it can be used by subcommands.
 			cmd.SetContext(context.WithValue(cmd.Context(), "provisioner", p))
 			return nil
