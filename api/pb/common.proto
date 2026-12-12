@@ -4,37 +4,7 @@ package api;
 
 option go_package = "github.com/psviderski/uncloud/api/pb";
 
-// Vendored at api/pb/vendor/google/rpc/status.proto.
-import "google/rpc/status.proto";
 import "google/protobuf/timestamp.proto";
-
-// Common metadata message nested in all reply message types, injected by the gRPC proxy to provide information
-// about the machine that responded to the request.
-message Metadata {
-  // ID of the machine the response came from.
-  string machine_id = 4;
-  // Name of the machine the response came from.
-  string machine_name = 5;
-  // Address of the machine the response came from.
-  string machine_addr = 1;
-
-  // error is set if the request to upstream failed. The rest of the response apart from this metadata message
-  // is undefined.
-  string error = 2;
-  // error as a gRPC Status message.
-  google.rpc.Status status = 3;
-}
-
-// A helper message for marshalling the metadata field and injecting it into the response by the gRPC proxy.
-message Empty {
-  Metadata metadata = 1;
-}
-
-// EmptyResponse is a response message to be returned by the gRPC proxy when a request to the upstream failed.
-// The nested Empty.Metadata message should contain an error.
-message EmptyResponse {
-  repeated Empty messages = 1;
-}
 
 message IP {
   bytes ip = 1;
