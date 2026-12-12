@@ -10,6 +10,7 @@ import (
 
 	composecli "github.com/compose-spec/compose-go/v2/cli"
 	"github.com/compose-spec/compose-go/v2/types"
+	composeapi "github.com/docker/compose/v2/pkg/api"
 	"github.com/docker/docker/api/types/image"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/go-connections/nat"
@@ -44,7 +45,7 @@ func TestComposeBuild(t *testing.T) {
 			},
 		},
 	}
-	c, _ := createTestCluster(t, clusterName, clusterOpts, true)
+	c, _ := createTestCluster(t, clusterName, clusterOpts)
 
 	machine := c.Machines[0]
 	client, err := machine.Connect(ctx)
@@ -139,12 +140,7 @@ func TestComposeBuild(t *testing.T) {
 		assert.ElementsMatch(t, servicesToBuildExpected, servicesToBuild)
 
 		// Build and push the images to the test registry.
-		// Create a minimal CLI instance for the build function (it's only used for cluster push, which we're not using here).
-		uncli := &cli.CLI{}
-		buildOpts := cli.BuildServicesOptions{
-			PushRegistry: true,
-		}
-		err = uncli.BuildServices(context.Background(), project, buildOpts)
+		err = cli.BuildServices(ctx, project, composeapi.BuildOptions{Push: true})
 		require.NoError(t, err)
 
 		// Check the image of the first service

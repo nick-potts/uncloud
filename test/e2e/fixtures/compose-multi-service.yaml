@@ -1,6 +1,7 @@
 services:
   test-compose-multi-web:
-    image: portainer/pause:3.9
+    image: busybox:1.37.0-musl
+    command: [httpd, -f, -p, "80"]
     environment:
       SERVICE: web
       VERSION: "1.0"
