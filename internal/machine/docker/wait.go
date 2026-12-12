@@ -32,52 +32,72 @@ func (s *Server) WaitForExit(ctx context.Context, id *wrapperspb.StringValue) (*
 	}
 }
 
-// Arm the event stream before inspecting so an early transition cannot be lost.
-// The timer enforces the deployment grace period even if no more events arrive.
+// WaitHealthy waits for Docker to report a healthy container. Without a health check,
+// the container must still be running at the end of the monitor period.
 func (s *Server) WaitHealthy(ctx context.Context, req *pb.HealthRequest) (*emptypb.Empty, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	changes, failures := s.client.Events(ctx, events.ListOptions{Filters: filters.NewArgs(filters.Arg("container", req.Id))})
-	grace := time.After(time.Duration(req.MonitorNanos))
-	var limit <-chan time.Time
+
+	// Subscribe before inspecting so we don't miss a health change between the two calls.
+	changes, failures := s.client.Events(ctx, events.ListOptions{
+		Filters: filters.NewArgs(filters.Arg("container", req.Id)),
+	})
+	monitor := time.Duration(req.MonitorNanos)
+	grace := time.After(monitor)
+	var deadline <-chan time.Time
+
 	for {
 		inspect, err := s.client.ContainerInspect(ctx, req.Id)
 		if err != nil {
 			return nil, err
 		}
 		ctr := api.Container{InspectResponse: inspect}
-		hc := ctr.Config.Healthcheck
-		checked := ctr.HasHealthcheck()
-		if checked && limit == nil {
-			interval, timeout, retries := hc.Interval, hc.Timeout, hc.Retries
-			if interval <= 0 {
-				interval = 30 * time.Second
-			}
-			if timeout <= 0 {
-				timeout = 30 * time.Second
-			}
-			if retries <= 0 {
-				retries = 3
-			}
-			limit = time.After(hc.StartPeriod + time.Duration(retries)*(interval+timeout) + 5*time.Second)
+		hasHealthcheck := ctr.HasHealthcheck()
+		if hasHealthcheck && deadline == nil {
+			deadline = time.After(healthcheckTimeout(ctr.Config.Healthcheck))
 		}
-		if ctr.Healthy() && ((checked && ctr.State.Health != nil) || (!checked && grace == nil)) {
+
+		healthReported := hasHealthcheck && ctr.State.Health != nil
+		monitored := !hasHealthcheck && grace == nil
+		if ctr.Healthy() && (healthReported || monitored) {
 			return &emptypb.Empty{}, nil
 		}
-		pending := checked && ctr.State.Running && !ctr.State.Restarting && (ctr.State.Health == nil || ctr.State.Health.Status == container.Starting)
-		if grace == nil && !pending {
-			return nil, status.Errorf(codes.FailedPrecondition, "container %s unhealthy after %s: %s (exit %d)", req.Id, time.Duration(req.MonitorNanos), ctr.State.Status, ctr.State.ExitCode)
+
+		// Docker may still be running its first check when the monitor period ends.
+		checkPending := hasHealthcheck && ctr.State.Running && !ctr.State.Restarting &&
+			(ctr.State.Health == nil || ctr.State.Health.Status == container.Starting)
+		if grace == nil && !checkPending {
+			return nil, status.Errorf(codes.FailedPrecondition, "container %s unhealthy after %s: %s (exit %d)",
+				req.Id, monitor, ctr.State.Status, ctr.State.ExitCode)
 		}
+
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case err := <-failures:
 			return nil, status.Errorf(codes.Unavailable, "watch Docker health: %v", err)
-		case <-limit:
+		case <-deadline:
 			return nil, status.Error(codes.DeadlineExceeded, "Docker health check timed out")
 		case <-grace:
 			grace = nil
 		case <-changes:
 		}
 	}
+}
+
+// healthcheckTimeout accounts for Docker's defaults and allows five seconds for scheduling delays.
+func healthcheckTimeout(hc *container.HealthConfig) time.Duration {
+	interval := hc.Interval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	timeout := hc.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	retries := hc.Retries
+	if retries <= 0 {
+		retries = 3
+	}
+	return hc.StartPeriod + time.Duration(retries)*(interval+timeout) + 5*time.Second
 }

@@ -39,7 +39,15 @@ func TestDockerReceipts(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	rpc := pb.NewDockerClient(conn)
-	ctr, err := engine.ContainerCreate(ctx, &container.Config{Image: image, Entrypoint: []string{"sh", "-c", "sleep 1; touch /ready; sleep 2; exit 23"}, Healthcheck: &container.HealthConfig{Test: []string{"CMD-SHELL", "test -e /ready"}, Interval: 200 * time.Millisecond, Retries: 20}}, &container.HostConfig{NetworkMode: "none"}, nil, nil, "")
+	ctr, err := engine.ContainerCreate(ctx, &container.Config{
+		Image:      image,
+		Entrypoint: []string{"sh", "-c", "sleep 1; touch /ready; sleep 2; exit 23"},
+		Healthcheck: &container.HealthConfig{
+			Test:     []string{"CMD-SHELL", "test -e /ready"},
+			Interval: 200 * time.Millisecond,
+			Retries:  20,
+		},
+	}, &container.HostConfig{NetworkMode: "none"}, nil, nil, "")
 	require.NoError(t, err)
 	defer engine.ContainerRemove(context.Background(), ctr.ID, container.RemoveOptions{Force: true, RemoveVolumes: true})
 	require.NoError(t, engine.ContainerStart(ctx, ctr.ID, container.StartOptions{}))
