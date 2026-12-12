@@ -6,17 +6,16 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
-	"time"
 
 	"charm.land/lipgloss/v2"
 	"github.com/docker/compose/v2/pkg/progress"
 	"github.com/psviderski/uncloud/cmd/uc/caddy"
 	"github.com/psviderski/uncloud/internal/cli"
-	"github.com/psviderski/uncloud/internal/cli/config"
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/psviderski/uncloud/internal/machine/network"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client"
+	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/spf13/cobra"
 )
 
@@ -26,7 +25,6 @@ type addOptions struct {
 	noInstall   bool
 	publicIP    string
 	sshKey      string
-	version     string
 	wgEndpoints []string
 	wgPort      int
 	wgMTU       int
@@ -40,40 +38,22 @@ func NewAddCommand() *cobra.Command {
 		Short: "Add a remote machine to a cluster.",
 		Long: `Add a new machine to an existing Uncloud cluster.
 
-By default, it installs Docker and the Uncloud daemon on the machine over SSH unless --no-install
-is specified, which assumes they are already installed and running.
+Use a disposable Linux host matching this kit. By default, uc installs Docker and copies
+uncloudd and post from beside uc over SSH. Use --no-install for a prepared host.
 
-Connection methods:
-  [ssh://]user@host   - Use system 'ssh' command with full SSH config support (default, no prefix required)
-  ssh+go://user@host  - Use Go's built-in SSH library`,
+Use [ssh://]user@host[:port]. The ssh+go:// and ssh+cli:// aliases also use the system ssh command.`,
 		Args: cobra.ExactArgs(1),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			cli.BindEnvToFlag(cmd, "yes", "UNCLOUD_AUTO_CONFIRM")
-			cli.BindEnvToFlag(cmd, "version", "UNCLOUD_DAEMON_VERSION")
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
 
-			// Determine connection mode and strip scheme.
-			destination := args[0]
-			useSSHGo := strings.HasPrefix(destination, "ssh+go://")
-			destination = strings.TrimPrefix(destination, "ssh+go://")
-			destination = strings.TrimPrefix(destination, "ssh+cli://")
-			destination = strings.TrimPrefix(destination, "ssh://")
-
-			user, host, port, err := config.SSHDestination(destination).Parse()
+			remoteMachine, err := cli.ParseRemoteMachine(args[0], opts.sshKey)
 			if err != nil {
-				return fmt.Errorf("parse remote machine: %w", err)
+				return err
 			}
-			remoteMachine := &cli.RemoteMachine{
-				User:     user,
-				Host:     host,
-				Port:     port,
-				KeyPath:  opts.sshKey,
-				UseSSHGo: useSSHGo,
-			}
-
 			return add(cmd.Context(), uncli, remoteMachine, opts)
 		},
 	}
@@ -85,8 +65,7 @@ Connection methods:
 	)
 	cmd.Flags().BoolVar(
 		&opts.noInstall, "no-install", false,
-		"Skip installation of Docker and the Uncloud daemon on the machine. "+
-			"Assumes they're already installed and running.",
+		"Use the running daemon and its installed dependencies.",
 	)
 	cmd.Flags().StringVar(
 		&opts.publicIP, "public-ip", "auto",
@@ -95,12 +74,7 @@ Connection methods:
 	)
 	cmd.Flags().StringVarP(
 		&opts.sshKey, "ssh-key", "i", "",
-		fmt.Sprintf("Path to SSH private key for remote login (if not already added to SSH agent). (default %q)",
-			cli.DefaultSSHKeyPath),
-	)
-	cmd.Flags().StringVar(
-		&opts.version, "version", "latest",
-		"Version of the Uncloud daemon to install on the machine. [$UNCLOUD_DAEMON_VERSION]",
+		"Path to SSH private key for remote login. Defaults to your SSH configuration.",
 	)
 	cmd.Flags().StringSliceVar(
 		&opts.wgEndpoints, "wg-endpoint", nil,
@@ -148,12 +122,11 @@ func add(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteMachine, 
 		return fmt.Errorf("invalid WireGuard MTU %d: must be 0 (auto-detect) or between %d and 65535",
 			opts.wgMTU, network.MinWireGuardMTU)
 	}
-	addOpts := cli.AddMachineOptions{
+	addOpts := cli.MachineOptions{
 		MachineName:   opts.name,
 		PublicIP:      publicIP,
 		RemoteMachine: remoteMachine,
 		SkipInstall:   opts.noInstall,
-		Version:       opts.version,
 		WireguardMTU:  opts.wgMTU,
 		WireguardPort: opts.wgPort,
 		AutoConfirm:   opts.yes,
@@ -167,32 +140,19 @@ func add(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteMachine, 
 		addOpts.WireguardEndpoints = endpoints
 	}
 
-	clusterClient, machineClient, err := uncli.AddMachine(ctx, addOpts)
+	clusterClient, err := uncli.EnrollMachine(ctx, addOpts)
 	if err != nil {
 		return err
 	}
 	defer clusterClient.Close()
-	defer machineClient.Close()
 
 	if opts.noCaddy {
 		return nil
 	}
 
-	// Wait for the cluster to be initialised on the machine to be able to deploy the Caddy service.
-	err = tui.RunSpinner(ctx, "Waiting for the machine to join the cluster...", func(ctx context.Context) error {
-		return machineClient.WaitClusterReady(ctx, 5*time.Minute)
-	})
-	if err != nil {
-		return fmt.Errorf("wait for machine to join the cluster: %w", err)
-	}
-	fmt.Println("Machine joined the cluster.")
-
 	// Deploy the current caddy service spec to run a container on the added machine. This keeps the service
 	// configuration however it was deployed and shouldn't change the containers on other machines if specs on them
 	// haven't diverged.
-	// NOTE: We use the cluster client to inspect and scale the Caddy service because the newly added machine may have
-	// issues accessing the API of existing machines in the cluster.
-	// See the issue for more details: https://github.com/psviderski/uncloud/issues/65.
 	caddySvc, err := clusterClient.InspectService(ctx, client.CaddyServiceName)
 	if err != nil {
 		if errors.Is(err, api.ErrNotFound) {
@@ -204,9 +164,7 @@ func add(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteMachine, 
 
 	fmt.Println()
 	fmt.Println("Preparing Caddy deployment...")
-	d := clusterClient.NewDeployment(caddySvc.Spec(), nil)
-
-	plan, err := d.Plan(ctx)
+	plan, err := deploy.PlanService(ctx, clusterClient, caddySvc.Spec(), deploy.Options{})
 	if err != nil {
 		return fmt.Errorf("plan caddy deployment: %w", err)
 	}
@@ -234,11 +192,11 @@ func add(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteMachine, 
 		}
 
 		err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
-			if _, err = d.Run(ctx); err != nil {
+			if err := plan.Execute(ctx, clusterClient); err != nil {
 				return fmt.Errorf("deploy caddy: %w", err)
 			}
 			return nil
-		}, uncli.ProgressOut(), fmt.Sprintf("Deploying service %s (%s mode)", d.Spec.Name, d.Spec.Mode))
+		}, uncli.ProgressOut(), fmt.Sprintf("Deploying service %s (%s mode)", plan.Spec.Name, plan.Spec.Mode))
 		if err != nil {
 			if ctx.Err() != nil {
 				fmt.Println()
@@ -250,5 +208,5 @@ func add(ctx context.Context, uncli *cli.CLI, remoteMachine *cli.RemoteMachine, 
 	}
 
 	fmt.Println()
-	return caddy.UpdateDomainRecords(ctx, machineClient, uncli.ProgressOut())
+	return caddy.UpdateDomainRecords(ctx, clusterClient, uncli.ProgressOut())
 }

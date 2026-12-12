@@ -1,10 +1,13 @@
 package cluster
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
 	"net/netip"
 
+	"github.com/psviderski/uncloud/api/pb"
+	"github.com/psviderski/uncloud/internal/machine/network"
+	"github.com/psviderski/uncloud/pkg/api"
 	"go4.org/netipx"
 )
 
@@ -12,70 +15,59 @@ const DefaultSubnetBits = 24
 
 var DefaultNetwork = netip.MustParsePrefix("10.210.0.0/16")
 
-// IPAM is an in-memory IP address manager for allocating and releasing subnets for machines from a cluster network.
-type IPAM struct {
-	network   netip.Prefix
-	allocated netipx.IPSetBuilder
-}
-
-func NewIPAM(network netip.Prefix) (*IPAM, error) {
-	if !network.IsValid() || network.Bits() == 0 {
-		return nil, errors.New("invalid network")
-	}
-	return &IPAM{
-		network: network.Masked(),
-	}, nil
-}
-
-// NewIPAMWithAllocated creates a new IPAM with the given network and already allocated subnets.
-func NewIPAMWithAllocated(network netip.Prefix, subnets []netip.Prefix) (*IPAM, error) {
-	ipam, err := NewIPAM(network)
-	if err != nil {
-		return nil, err
-	}
-	for _, sn := range subnets {
-		if err = ipam.AllocateSubnet(sn); err != nil {
-			return nil, fmt.Errorf("allocate subnet %s: %w", sn, err)
+// Assign fills in a machine offer before the operator signs it. Offline members
+// keep their subnets. Only the signed invitation reserves the allocation.
+func Assign(prefix netip.Prefix, members []*pb.MachineInfo, offer *pb.MachineInfo) error {
+	if offer.Name == "" {
+		names := make([]string, len(members))
+		for i, m := range members {
+			names[i] = m.Name
 		}
-	}
-	return ipam, nil
-}
-
-func (ipam *IPAM) AllocateSubnetLen(bits int) (netip.Prefix, error) {
-	if bits < ipam.network.Bits() || bits > ipam.network.Addr().BitLen() {
-		return netip.Prefix{}, errors.New("invalid subnet size")
-	}
-
-	subnet := netip.PrefixFrom(ipam.network.Addr(), bits)
-	for ipam.network.Contains(subnet.Addr()) {
-		ipset, err := ipam.allocated.IPSet()
+		name, err := DefaultMachineName(offer.Hostname, names)
 		if err != nil {
-			return netip.Prefix{}, fmt.Errorf("get allocated IP set: %w", err)
+			return err
 		}
-		if !ipset.OverlapsPrefix(subnet) {
-			ipam.allocated.AddPrefix(subnet)
-			return subnet, nil
-		}
-
-		nextSubnetAddr := netipx.PrefixLastIP(subnet).Next()
-		subnet = netip.PrefixFrom(nextSubnetAddr, bits)
+		offer.Name = name
+	}
+	if err := api.ValidateMachineName(offer.Name); err != nil {
+		return err
+	}
+	if !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix.Bits() > DefaultSubnetBits {
+		return fmt.Errorf("invalid cluster network %s", prefix)
+	}
+	cfg := offer.Network
+	if len(cfg.GetEndpoints()) == 0 {
+		return fmt.Errorf("no WireGuard endpoints for %s", offer.Name)
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
 	}
 
-	return netip.Prefix{}, errors.New("no available subnet")
-}
-
-func (ipam *IPAM) AllocateSubnet(subnet netip.Prefix) error {
-	subnetLastIP := netipx.PrefixLastIP(subnet)
-	if !ipam.network.Contains(subnet.Addr()) || !ipam.network.Contains(subnetLastIP) {
-		return errors.New("subnet not in network")
+	var available netipx.IPSetBuilder
+	available.AddPrefix(prefix.Masked())
+	for _, m := range members {
+		if m.Name == offer.Name {
+			return fmt.Errorf("machine with name %q already exists", m.Name)
+		}
+		if bytes.Equal(m.Network.PublicKey, cfg.PublicKey) {
+			return fmt.Errorf("machine already enrolled as %q", m.Name)
+		}
+		subnet, err := m.Network.Subnet.ToPrefix()
+		if err != nil || !prefix.Contains(subnet.Addr()) || subnet.Bits() != DefaultSubnetBits {
+			return fmt.Errorf("invalid subnet for %s in %s", m.Name, prefix)
+		}
+		available.RemovePrefix(subnet)
 	}
-	ipset, err := ipam.allocated.IPSet()
+	free, err := available.IPSet()
 	if err != nil {
-		return fmt.Errorf("get allocated IP set: %w", err)
+		return err
 	}
-	if ipset.OverlapsPrefix(subnet) {
-		return errors.New("subnet overlaps with allocated subnets")
+	subnet, _, ok := free.RemoveFreePrefix(DefaultSubnetBits)
+	if !ok {
+		return fmt.Errorf("no available subnet in %s", prefix)
 	}
-	ipam.allocated.AddPrefix(subnet)
-	return nil
+	cfg.Subnet = pb.NewIPPrefix(subnet)
+	cfg.ManagementIp = pb.NewIP(network.ManagementIP(cfg.PublicKey))
+	offer.Id, err = NewMachineID()
+	return err
 }

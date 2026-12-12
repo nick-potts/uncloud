@@ -2,7 +2,6 @@ package machine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,33 +21,19 @@ import (
 	"github.com/docker/docker/client"
 	"github.com/docker/go-connections/sockets"
 	"github.com/psviderski/uncloud/api/pb"
-	"github.com/psviderski/uncloud/internal/corrosion"
 	"github.com/psviderski/uncloud/internal/docker"
-	"github.com/psviderski/uncloud/internal/fs"
 	"github.com/psviderski/uncloud/internal/grpcshutdown"
 	"github.com/psviderski/uncloud/internal/grpcversion"
 	"github.com/psviderski/uncloud/internal/journal"
-	apiproxy "github.com/psviderski/uncloud/internal/machine/api/proxy"
 	"github.com/psviderski/uncloud/internal/machine/caddyconfig"
-	"github.com/psviderski/uncloud/internal/machine/caddystorage"
-	"github.com/psviderski/uncloud/internal/machine/cluster"
-	"github.com/psviderski/uncloud/internal/machine/constants"
-	"github.com/psviderski/uncloud/internal/machine/corromigrate"
-	"github.com/psviderski/uncloud/internal/machine/corroservice"
 	"github.com/psviderski/uncloud/internal/machine/dns"
 	machinedocker "github.com/psviderski/uncloud/internal/machine/docker"
-	"github.com/psviderski/uncloud/internal/machine/hub"
-	"github.com/psviderski/uncloud/internal/machine/metrics"
 	"github.com/psviderski/uncloud/internal/machine/network"
 	"github.com/psviderski/uncloud/internal/machine/osinfo"
 	"github.com/psviderski/uncloud/internal/machine/store"
-	"github.com/psviderski/uncloud/internal/secret"
 	"github.com/psviderski/uncloud/internal/version"
 	"github.com/psviderski/uncloud/pkg/api"
-	"github.com/psviderski/uncloud/pkg/distlock"
-	distlockgrpc "github.com/psviderski/uncloud/pkg/distlock/grpc"
-	"github.com/psviderski/unregistry"
-	"github.com/siderolabs/grpc-proxy/proxy"
+
 	"golang.org/x/sync/errgroup"
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"google.golang.org/grpc"
@@ -60,18 +45,12 @@ import (
 )
 
 const (
-	// DefaultMachineAPISockPath is the default path to the Unix socket for API requests handled directly by this
-	// machine.
-	DefaultMachineAPISockPath = "/run/uncloud/machine.sock"
-	// DefaultClusterAPISockPath is the default path to the Unix socket for the client-facing API that routes requests
-	// across the cluster.
+	// DefaultClusterAPISockPath is the default path to the Unix socket for the client-facing API.
 	DefaultClusterAPISockPath = "/run/uncloud/api/uncloud.sock"
 	DefaultSockGroup          = "uncloud"
 	// DefaultCaddyAdminSockPath is the default path to the Caddy admin socket for validating the generated Caddy
 	// reverse proxy configuration.
 	DefaultCaddyAdminSockPath = "/run/uncloud/caddy/admin.sock"
-	// DefaultCorrosionRunDir is the default runtime directory for the Corrosion service.
-	DefaultCorrosionRunDir = "/run/uncloud/corrosion"
 
 	// apiStreamsGracePeriod is how long open API streams can run on shutdown before they're cancelled.
 	apiStreamsGracePeriod = 5 * time.Second
@@ -82,33 +61,15 @@ const (
 type Config struct {
 	// DataDir is the directory where the machine stores its persistent state. Default is /var/lib/uncloud.
 	DataDir string
-	// MachineAPISockPath is the path to the Unix socket for API requests handled directly by this machine.
-	MachineAPISockPath string
-	// ClusterAPISockPath is the path to the Unix socket for the client-facing API that routes requests across the
-	// cluster.
+	// ClusterAPISockPath is the path to the Unix socket for the client-facing API.
 	ClusterAPISockPath string
-	// ClusterAPIListener is an optional pre-bound listener for the client-facing API that routes requests across the
-	// cluster. If set, Run takes ownership of it and closes it on shutdown or startup failure.
+	// ClusterAPIListener is an optional pre-bound listener for the client-facing API.
+	// If set, Run takes ownership of it and closes it on shutdown or startup failure.
 	ClusterAPIListener net.Listener
-
-	CorrosionDataDir string
-	// CorrosionRunDir is the runtime directory for the corrosion service.
-	CorrosionRunDir        string
-	CorrosionAPIListenAddr netip.AddrPort
-	CorrosionAPIAddr       netip.AddrPort
-	CorrosionAdminSockPath string
-	CorrosionService       corroservice.Service
-	// CorrosionUser sets the Linux user for running the corrosion service.
-	CorrosionUser string
 
 	// DockerClient manages system and user containers using the local Docker daemon.
 	DockerClient *client.Client
-	// ContainerdSockPath is the path to the containerd.sock used by Docker.
-	ContainerdSockPath string
 
-	// CaddyConfigDir specifies the directory where the machine generates the Caddy reverse proxy configuration file
-	// for routing external traffic to service containers across the internal network. Default is DataDir/caddy.
-	CaddyConfigDir string
 	// DNSUpstreams specifies the upstream DNS servers for the embedded internal DNS server.
 	DNSUpstreams []netip.AddrPort
 }
@@ -121,9 +82,6 @@ func (c *Config) SetDefaults() (*Config, error) {
 	if cfg.DataDir == "" {
 		cfg.DataDir = "/var/lib/uncloud"
 	}
-	if cfg.MachineAPISockPath == "" {
-		cfg.MachineAPISockPath = DefaultMachineAPISockPath
-	}
 	if cfg.ClusterAPISockPath == "" && cfg.ClusterAPIListener == nil {
 		cfg.ClusterAPISockPath = DefaultClusterAPISockPath
 	}
@@ -135,89 +93,44 @@ func (c *Config) SetDefaults() (*Config, error) {
 		}
 		cfg.DockerClient = cli
 	}
-	if cfg.CorrosionDataDir == "" {
-		cfg.CorrosionDataDir = filepath.Join(cfg.DataDir, "corrosion")
-	}
-	if cfg.CorrosionRunDir == "" {
-		cfg.CorrosionRunDir = DefaultCorrosionRunDir
-	}
-	if !cfg.CorrosionAPIListenAddr.IsValid() {
-		cfg.CorrosionAPIListenAddr = netip.AddrPortFrom(
-			netip.AddrFrom4([4]byte{127, 0, 0, 1}), corroservice.DefaultAPIPort)
-	}
-	if !cfg.CorrosionAPIAddr.IsValid() {
-		cfg.CorrosionAPIAddr = netip.AddrPortFrom(
-			netip.AddrFrom4([4]byte{127, 0, 0, 1}), corroservice.DefaultAPIPort)
-	}
-	if cfg.CorrosionAdminSockPath == "" {
-		cfg.CorrosionAdminSockPath = filepath.Join(cfg.CorrosionRunDir, "admin.sock")
-	}
-	if cfg.CorrosionUser == "" {
-		cfg.CorrosionUser = corroservice.DefaultUser
-	}
-	if cfg.CorrosionService == nil {
-		uid, gid, err := fs.LookupUIDGID(cfg.CorrosionUser)
-		if err != nil {
-			return nil, fmt.Errorf("lookup corrosion user %q: %w", cfg.CorrosionUser, err)
-		}
-		cfg.CorrosionService = &corroservice.DockerService{
-			Client:  cfg.DockerClient,
-			Image:   corroservice.Image,
-			Name:    corroservice.ContainerName,
-			DataDir: cfg.CorrosionDataDir,
-			RunDir:  cfg.CorrosionRunDir,
-			User:    fmt.Sprintf("%d:%d", uid, gid),
-		}
-	}
-
-	if cfg.CaddyConfigDir == "" {
-		cfg.CaddyConfigDir = filepath.Join(cfg.DataDir, "caddy")
-	}
 
 	return &cfg, nil
 }
 
 type Machine struct {
 	pb.UnimplementedMachineServer
+	pb.UnimplementedObservationsServer
+	postDir   string
+	invited   chan struct{}
+	postReady chan struct{}
 
 	config Config
 	state  *State
-	// started is closed when the machine and cluster API servers are ready to serve requests.
+	// started is closed when the local API is ready to serve requests.
 	started chan struct{}
-	// initialised is closed when the machine is configured as a member of a cluster.
-	initialised chan struct{}
 	// networkReady is closed when the Docker network is configured and ready for containers.
 	networkReady chan struct{}
-	// clusterReady is closed when the cluster controller has finished starting all components
-	// and the machine is ready to serve cluster requests.
+	// clusterReady is closed when the machine can serve cluster requests.
 	clusterReady chan struct{}
 	// resetting is true when the machine is being reset.
 	resetting bool
 	// stop cancels the Run method context to stop the machine gracefully.
 	stop func()
 
-	clusterCtrl *clusterController
-	// store is the cluster store backed by a distributed Corrosion database.
-	store   *store.Store
-	cluster *cluster.Cluster
+	wgnet              *network.WireGuardNetwork
+	syncMachineTrigger chan struct{}
+	store              *store.Store
 	// dockerService provides high-level operations for managing Docker containers.
 	dockerService *machinedocker.Service
-	dockerServer  *machinedocker.Server
-	// machineAPIServer handles API requests directly on this machine.
-	machineAPIServer *grpc.Server
 	// caddyService provides methods to interact with the Caddy configuration on the machine.
 	caddyService *caddyconfig.Service
 
-	// proxyDirector routes API requests to local or remote machines.
-	proxyDirector *apiproxy.Director
-	// clusterAPIServer is the client-facing gRPC server that routes API requests across the cluster. It sends requests
-	// to one or more local or remote machines and aggregates their responses.
 	clusterAPIServer *grpc.Server
-	// streamCanceller ends the streams still open on the machine and cluster API servers when the machine shuts down.
+	// streamCanceller ends the streams still open on the API server during shutdown.
 	streamCanceller *grpcshutdown.StreamCanceller
 
 	// mu protects the Machine from concurrent reads and writes.
-	mu sync.RWMutex
+	mu sync.Mutex
 }
 
 func NewMachine(config *Config) (*Machine, error) {
@@ -253,110 +166,54 @@ func NewMachine(config *Config) (*Machine, error) {
 		}
 	}
 
-	// Generate and persist a token for Corrosion API if not already present in the state.
-	if len(state.CorrosionAPIToken) == 0 {
-		token, tErr := secret.New(16)
-		if tErr != nil {
-			return nil, fmt.Errorf("generate corrosion API token: %w", tErr)
-		}
+	dockerService := machinedocker.NewService(config.DockerClient, config.DataDir)
 
-		state.CorrosionAPIToken = token
-		if err = state.Save(); err != nil {
-			return nil, fmt.Errorf("save machine state with corrosion API token: %w", err)
-		}
-		slog.Info("Generated Corrosion API bearer token.")
-	}
-
-	corro, err := corrosion.NewAPIClient(config.CorrosionAPIAddr, state.CorrosionAPIToken.String())
-	if err != nil {
-		return nil, fmt.Errorf("create corrosion API client: %w", err)
-	}
-	corroAdmin, err := corrosion.NewAdminClient(config.CorrosionAdminSockPath)
-	if err != nil {
-		return nil, fmt.Errorf("create corrosion admin client: %w", err)
-	}
-	corroStore := store.New(corro, corroAdmin)
-
-	initialised := make(chan struct{})
-	clusterReady := make(chan struct{})
-	c := cluster.NewCluster(corroStore, corroAdmin, initialised, clusterReady)
-
-	// Init dependencies for a gRPC Docker server that proxies requests to the local Docker daemon.
-	dbFilePath := filepath.Join(config.DataDir, DBFileName)
-	db, err := NewDB(dbFilePath)
-	if err != nil {
-		return nil, fmt.Errorf("init machine database: %w", err)
-	}
-	dockerService := machinedocker.NewService(config.DockerClient, db)
-
-	// Init the client-facing API server that routes requests to local or remote machines.
-	mapper := apiproxy.NewCorrosionMapper(corroStore)
-	proxyDirector := apiproxy.NewDirector(config.MachineAPISockPath, constants.UncloudAPIPort, mapper)
 	streamCanceller := grpcshutdown.NewStreamCanceller()
 	clusterAPIServer := grpc.NewServer(
-		grpc.ForceServerCodecV2(proxy.Codec()),
-		// The unknown service handler serves all requests as streams so only stream interceptors are needed.
+		grpc.UnaryInterceptor(grpcversion.ServerUnaryInterceptor),
 		grpc.ChainStreamInterceptor(grpcversion.ServerStreamInterceptor, streamCanceller.Interceptor),
-		grpc.UnknownServiceHandler(
-			proxy.TransparentHandler(proxyDirector.Director),
-		),
 	)
-
 	m := &Machine{
-		config:           *config,
-		state:            state,
-		started:          make(chan struct{}),
-		initialised:      initialised,
-		networkReady:     make(chan struct{}),
-		clusterReady:     clusterReady,
-		store:            corroStore,
-		cluster:          c,
-		dockerService:    dockerService,
-		caddyService:     caddyconfig.NewService(config.CaddyConfigDir),
-		proxyDirector:    proxyDirector,
+		config:             *config,
+		state:              state,
+		started:            make(chan struct{}),
+		networkReady:       make(chan struct{}),
+		clusterReady:       make(chan struct{}),
+		syncMachineTrigger: make(chan struct{}, 1),
+		store:              store.New(),
+		dockerService:      dockerService,
+		caddyService:       caddyconfig.NewService(filepath.Join(config.DataDir, "caddy")),
+
 		clusterAPIServer: clusterAPIServer,
 		streamCanceller:  streamCanceller,
 	}
 
-	// Machine IP will only be available after the machine is initialised as a cluster member so wrap it in a function.
-	internalDNSIP := func() netip.Addr {
-		return m.IP()
-	}
-	// Machine ID will only be available after the machine is initialised as a cluster member so wrap it in a function.
-	machineID := func() string {
-		return m.state.ID
-	}
-	m.dockerServer = machinedocker.NewServer(dockerService, db, internalDNSIP, machineID, machinedocker.ServerOptions{
+	dockerServer := machinedocker.NewServer(dockerService, m.IP, func() string { return m.state.ID }, machinedocker.ServerOptions{
 		NetworkReady:        m.IsNetworkReady,
 		WaitForNetworkReady: m.WaitForNetworkReady,
 	})
-	caddyServer := caddyconfig.NewServer(m.caddyService)
+	caddyServer := caddyconfig.NewServer(m.caddyService, func(ctx context.Context) ([]api.ServiceContainer, error) {
+		local, err := dockerService.ListServiceContainers(ctx, caddyconfig.CaddyServiceName)
+		return slices.DeleteFunc(local, api.ServiceContainer.IsHook), err
+	})
 
-	caddyStore, err := corroStore.Keyspace(caddystorage.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("create namespaced cluster store for Caddy storage: %w", err)
+	pb.RegisterMachineServer(clusterAPIServer, m)
+	pb.RegisterObservationsServer(clusterAPIServer, m)
+	pb.RegisterDockerServer(clusterAPIServer, dockerServer)
+	pb.RegisterCaddyServer(clusterAPIServer, caddyServer)
+
+	m.postDir = filepath.Join(config.DataDir, "waypost")
+	m.invited = make(chan struct{})
+	m.postReady = make(chan struct{})
+	if _, err := os.Stat(filepath.Join(m.postDir, "invite")); err == nil {
+		close(m.invited)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
-	caddyStorageServer := caddystorage.NewServer(caddyStore)
-
-	leaseServer := distlockgrpc.NewServer(distlock.NewMemoryStore())
-
-	machineAPIServer := grpc.NewServer(grpc.StreamInterceptor(streamCanceller.Interceptor))
-	pb.RegisterMachineServer(machineAPIServer, m)
-	pb.RegisterClusterServer(machineAPIServer, c)
-	pb.RegisterDockerServer(machineAPIServer, m.dockerServer)
-	pb.RegisterCaddyServer(machineAPIServer, caddyServer)
-	pb.RegisterCaddyStorageServer(machineAPIServer, caddyStorageServer)
-	distlockgrpc.RegisterLeaseServer(machineAPIServer, leaseServer)
-	m.machineAPIServer = machineAPIServer
-
-	if m.Initialised() {
-		close(m.initialised)
-	}
-
 	return m, nil
 }
 
-// Started returns a channel that is closed when the machine and cluster API servers are ready to serve requests.
+// Started returns a channel that is closed when the local API is ready to serve requests.
 func (m *Machine) Started() <-chan struct{} {
 	return m.started
 }
@@ -370,31 +227,6 @@ func (m *Machine) Initialised() bool {
 	return m.state.ID != ""
 }
 
-// ContainerdSock returns the path to the containerd socket used by Docker, auto-discovering it from well-known
-// locations if it's not explicitly configured.
-// Returns an empty string if the socket cannot be detected.
-func (m *Machine) ContainerdSock() string {
-	if m.config.ContainerdSockPath != "" {
-		return m.config.ContainerdSockPath
-	}
-
-	paths := []string{
-		"/run/containerd/containerd.sock", // Default path on most Linux distributions.
-		"/run/docker/containerd/containerd.sock",
-		"/var/run/containerd/containerd.sock",
-		"/var/run/docker/containerd/containerd.sock",
-	}
-	for _, path := range paths {
-		if _, err := os.Stat(path); err == nil {
-			slog.Debug("Detected containerd socket used by Docker.", "path", path)
-			return path
-		}
-	}
-
-	slog.Warn("Failed to auto-detect containerd socket used by Docker.")
-	return ""
-}
-
 // IP returns the machine IPv4 address in the cluster network which is the first address in the machine subnet.
 func (m *Machine) IP() netip.Addr {
 	if !m.Initialised() {
@@ -402,6 +234,15 @@ func (m *Machine) IP() netip.Addr {
 	}
 
 	return network.MachineIP(m.state.Network.Subnet)
+}
+
+func newReader(view pb.ObservationsServer) *grpc.Server {
+	// Register only the read API. New operator methods stay private by default.
+	readServer := grpc.NewServer(grpc.UnknownServiceHandler(func(any, grpc.ServerStream) error {
+		return status.Error(codes.PermissionDenied, "operator access required")
+	}))
+	pb.RegisterObservationsServer(readServer, view)
+	return readServer
 }
 
 func (m *Machine) Run(ctx context.Context) error {
@@ -425,14 +266,15 @@ func (m *Machine) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err = prepareUnixSocketDirectory(m.config.MachineAPISockPath, sockGID); err != nil {
-		return fmt.Errorf("prepare machine API Unix socket directory: %w", err)
+	// systemd can create both directories as root before the daemon starts.
+	if clusterAPISockPath == DefaultClusterAPISockPath {
+		if err = prepareUnixSocketDirectory("/run/uncloud", sockGID); err != nil {
+			return err
+		}
 	}
-	// The cluster API socket activated by systemd may have been created with root group ownership.
-	// Apply the intended access permissions.
 	if clusterAPISockPath != "" {
-		if err = prepareUnixSocketDirectory(clusterAPISockPath, sockGID); err != nil {
-			return fmt.Errorf("prepare cluster API Unix socket directory: %w", err)
+		if err = prepareUnixSocketDirectory(filepath.Dir(clusterAPISockPath), sockGID); err != nil {
+			return err
 		}
 	}
 
@@ -442,14 +284,6 @@ func (m *Machine) Run(ctx context.Context) error {
 	}
 	defer m.config.DockerClient.Close()
 
-	// Bind the API listeners before starting the dependencies (e.g. corrosion) to not deal with the teardown
-	// on failure.
-	machineAPIListener, err := sockets.NewUnixSocket(m.config.MachineAPISockPath, sockGID)
-	if err != nil {
-		return fmt.Errorf("listen machine API Unix socket %q: %w", m.config.MachineAPISockPath, err)
-	}
-	defer machineAPIListener.Close()
-
 	if clusterAPIListener == nil {
 		clusterAPIListener, err = sockets.NewUnixSocket(clusterAPISockPath, sockGID)
 		if err != nil {
@@ -458,41 +292,29 @@ func (m *Machine) Run(ctx context.Context) error {
 		defer clusterAPIListener.Close()
 	}
 
-	// Configure and start the corrosion service on the loopback if the machine is not initialised as a cluster
-	// member. This provides the store required for the machine to initialise a new cluster on it. Once the machine
-	// is initialised, the corrosion service is managed by the clusterController.
-	if !m.Initialised() {
-		if err := m.configureCorrosion(); err != nil {
-			return fmt.Errorf("configure corrosion service: %w", err)
-		}
-		slog.Info("Configured corrosion service.", "dir", m.config.CorrosionDataDir)
-
-		if err := m.config.CorrosionService.Start(ctx); err != nil {
-			return fmt.Errorf("start corrosion service: %w", err)
-		}
-		slog.Info("Corrosion service started.")
-	} else {
-		// Migrate the on-disk Corrosion store to 2026.x.x (v1.0.0 upstream) if a v0.x store.db is detected,
-		// before any Corrosion start attempt. The legacy systemd unit (if installed) is stopped here too
-		// so we own the data dir exclusively.
-		if err := corromigrate.MigrateIfNeeded(ctx, m.config.CorrosionDataDir, m.config.CorrosionUser); err != nil {
-			return fmt.Errorf("migrate corrosion store: %w", err)
-		}
+	if err := os.MkdirAll(m.postDir, 0o700); err != nil {
+		return err
 	}
+	operator, err := sockets.NewUnixSocketWithOpts(filepath.Join(m.postDir, "operator.sock"), sockets.WithChmod(0o600))
+	if err != nil {
+		return fmt.Errorf("listen for Waypost operator: %w", err)
+	}
+	defer operator.Close()
+	reader, err := sockets.NewUnixSocketWithOpts(filepath.Join(m.postDir, "read.sock"), sockets.WithChmod(0o600))
+	if err != nil {
+		return fmt.Errorf("listen for Waypost readers: %w", err)
+	}
+	defer reader.Close()
 
-	// Use an errgroup to coordinate error handling and graceful shutdown of multiple machine components.
 	errGroup, ctx := errgroup.WithContext(ctx)
+	// Keep the transport alive until the API has answered the Reset RPC.
+	postCtx, stopPost := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopPost()
+	errGroup.Go(func() error { return m.runWaypost(postCtx) })
+	readServer := newReader(m)
+	errGroup.Go(func() error { return m.clusterAPIServer.Serve(operator) })
+	errGroup.Go(func() error { return readServer.Serve(reader) })
 
-	// Start the API server that handles requests directly on this machine.
-	errGroup.Go(func() error {
-		slog.Info("Starting machine API server.", "path", m.config.MachineAPISockPath)
-		if err := m.machineAPIServer.Serve(machineAPIListener); err != nil {
-			return fmt.Errorf("machine API server failed: %w", err)
-		}
-		return nil
-	})
-
-	// Start the client-facing API server that routes requests across the cluster.
 	errGroup.Go(func() error {
 		slog.Info("Starting cluster API server.", "path", clusterAPIListener.Addr().String())
 		if err := m.clusterAPIServer.Serve(clusterAPIListener); err != nil {
@@ -503,165 +325,38 @@ func (m *Machine) Run(ctx context.Context) error {
 	// Signal that the machine is ready.
 	close(m.started)
 
-	// Wait for the machine to be initialised as a member of a cluster and run the cluster controller.
 	errGroup.Go(func() error {
-		if !m.Initialised() {
-			slog.Info(
-				"Waiting for the machine to be initialised as a member of a cluster to start the cluster controller.",
-			)
-		}
-
 		select {
-		case <-m.initialised:
-			m.cluster.UpdateMachineID(m.state.ID)
-
-			// Ensure the corrosion config is up to date, including a new gossip address if the machine
-			// has just joined a cluster.
-			if err := m.configureCorrosion(); err != nil {
-				return fmt.Errorf("configure corrosion service: %w", err)
-			}
-			slog.Info("Configured corrosion service.", "dir", m.config.CorrosionDataDir)
-
-			slog.Info("Starting cluster controller.")
-			// Update the proxy director's local address to the machine's management IP address, allowing
-			// the proxy to identify which requests should be handled by the local API server.
-			m.proxyDirector.UpdateLocalAddress(m.state.Network.ManagementIP.String())
-			proxyServer := grpc.NewServer(
-				grpc.ForceServerCodecV2(proxy.Codec()),
-				grpc.StreamInterceptor(grpcversion.ServerStreamInterceptor),
-				grpc.UnknownServiceHandler(
-					proxy.TransparentHandler(m.proxyDirector.Director),
-				),
-			)
-
-			// Create a new caddyconfig controller for managing the Caddy reverse proxy configuration.
-			// It will also serve the current machine ID at /.uncloud-verify to verify Caddy reachability.
-			caddyconfigCtrl, err := caddyconfig.NewController(
-				m.state.ID,
-				m.caddyService,
-				DefaultCaddyAdminSockPath,
-				m.store,
-			)
-			if err != nil {
-				return fmt.Errorf("create caddyconfig controller: %w", err)
-			}
-
-			dnsResolver := dns.NewClusterResolver(m.store)
-			dnsServer, err := dns.NewServer(
-				m.IP(),
-				m.state.Network.Subnet,
-				dnsResolver,
-				m.config.DNSUpstreams,
-			)
-			if err != nil {
-				return fmt.Errorf("create embedded DNS server: %w", err)
-			}
-
-			var unreg *unregistry.Registry
-			if containerdSock := m.ContainerdSock(); containerdSock != "" {
-				isContainerdStore, err := m.dockerService.IsContainerdImageStoreEnabled(ctx)
-				if err != nil {
-					return fmt.Errorf("check if Docker uses containerd image store: %w", err)
-				}
-
-				if isContainerdStore {
-					// Create an embedded container registry listening on the machine IP address and
-					// using the local Docker (containerd) image store as its backend.
-					unreg, err = unregistry.NewRegistry(unregistry.Config{
-						Addr:                net.JoinHostPort(m.IP().String(), strconv.Itoa(constants.UnregistryPort)),
-						ContainerdNamespace: "moby",
-						ContainerdSock:      containerdSock,
-						LogFormatter:        "text",
-						LogLevel:            "info",
-					})
-					if err != nil {
-						return fmt.Errorf("create embedded registry: %w", err)
-					}
-				} else {
-					slog.Warn("Skipping embedded unregistry setup as Docker is not using the containerd image store.")
-				}
-			} else {
-				slog.Warn("Skipping embedded unregistry setup as the containerd socket path could not be detected.")
-			}
-
-			// Hub requests through the tunnel are routed to local or remote machines like cluster API requests.
-			hubCtrl := hub.NewController(m.store.Hub, m.state.ID, m.state.Network.PrivateKey, m.proxyDirector.Director)
-
-			metricsServer := metrics.New(m.IP())
-
-			m.mu.Lock()
-			m.clusterCtrl, err = newClusterController(
-				m,
-				m.store,
-				proxyServer,
-				m.config.CorrosionService,
-				m.config.CorrosionDataDir,
-				m.dockerService,
-				m.networkReady,
-				m.clusterReady,
-				caddyconfigCtrl,
-				dnsServer,
-				dnsResolver,
-				unreg,
-				hubCtrl,
-				metricsServer,
-			)
-			m.mu.Unlock()
-			if err != nil {
-				return fmt.Errorf("initialise cluster controller: %w", err)
-			}
-
-			if err = m.clusterCtrl.Run(ctx); err != nil {
-				return fmt.Errorf("run cluster controller: %w", err)
-			}
-			slog.Info("Cluster controller stopped.")
-
+		case <-m.postReady:
+			return m.runCluster(ctx)
 		case <-ctx.Done():
-			// The context was cancelled before the machine was initialised.
+			return nil
 		}
-
-		return nil
 	})
 
 	// Shutdown goroutine.
 	errGroup.Go(func() error {
 		<-ctx.Done()
+		readServer.Stop()
 		// Let in-flight requests such as Reset finish, then end long-running streams such as watches and followed
 		// logs. Graceful stop would otherwise wait for them until clients disconnect.
 		cancelStreams := time.AfterFunc(apiStreamsGracePeriod, m.streamCanceller.Cancel)
 		defer cancelStreams.Stop()
 		forceStop := time.AfterFunc(apiServersStopTimeout, func() {
 			slog.Warn("API servers graceful stop timed out, forcing stop.", "timeout", apiServersStopTimeout)
-			m.machineAPIServer.Stop()
 			m.clusterAPIServer.Stop()
 		})
 		defer forceStop.Stop()
 
-		slog.Info("Stopping machine API server.")
-		m.machineAPIServer.GracefulStop()
-		slog.Info("Machine API server stopped.")
-
 		slog.Info("Stopping cluster API server.")
 		m.clusterAPIServer.GracefulStop()
-		// Close the proxy director to close all backend connections.
-		m.proxyDirector.Close()
+		stopPost()
 		slog.Info("Cluster API server stopped.")
 
 		return nil
 	})
 
 	err = errGroup.Wait()
-
-	// Stop the corrosion container only after the API servers, cluster controller, and all components depending on the
-	// store have stopped, so this machine keeps serving the store until then. Use a fresh context because ctx
-	// is already cancelled here.
-	slog.Info("Stopping corrosion service.")
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if stopErr := m.config.CorrosionService.Stop(stopCtx); stopErr != nil {
-		slog.Error("Failed to stop corrosion service.", "err", stopErr)
-	}
-	cancel()
-	slog.Info("Corrosion service stopped.")
 
 	// Clean up the machine data and resources if the machine shutdown was initiated by a reset.
 	if m.resetting {
@@ -699,8 +394,7 @@ func socketGID() (int, error) {
 }
 
 // prepareUnixSocketDirectory ensures the socket's parent directory has the intended group and permissions.
-func prepareUnixSocketDirectory(path string, gid int) error {
-	parent, _ := filepath.Split(path)
+func prepareUnixSocketDirectory(parent string, gid int) error {
 	if err := os.MkdirAll(parent, 0o750); err != nil {
 		return fmt.Errorf("create directory %q: %w", parent, err)
 	}
@@ -716,91 +410,16 @@ func prepareUnixSocketDirectory(path string, gid int) error {
 	return nil
 }
 
-func (m *Machine) configureCorrosion() error {
-	if len(m.state.CorrosionAPIToken) == 0 {
-		return fmt.Errorf("corrosion API token not set in machine state")
-	}
-	if err := corroservice.MkDir(m.config.CorrosionDataDir, m.config.CorrosionUser); err != nil {
-		return fmt.Errorf("create corrosion data directory: %w", err)
-	}
-	if err := corroservice.MkDir(m.config.CorrosionRunDir, m.config.CorrosionUser); err != nil {
-		return fmt.Errorf("create corrosion runtime directory: %w", err)
-	}
-	configPath := filepath.Join(m.config.CorrosionDataDir, "config.toml")
-	schemaPath := filepath.Join(m.config.CorrosionDataDir, "schema.sql")
-
-	// Use a loopback address as the gossip address (required) unless the machine has joined a cluster
-	// and has a management IP.
-	gossipAddr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), corroservice.DefaultGossipPort)
-	if m.state.Network.ManagementIP.IsValid() {
-		gossipAddr = netip.AddrPortFrom(m.state.Network.ManagementIP, corroservice.DefaultGossipPort)
-	}
-	// TODO: use a partial list of machine peers for bootstrapping if the cluster is large.
-	var bootstrap []string
-	for _, peer := range m.state.Network.Peers {
-		if peer.Subnet == nil {
-			// Skip non-machine peers.
-			continue
-		}
-		bootstrap = append(bootstrap, netip.AddrPortFrom(peer.ManagementIP, corroservice.DefaultGossipPort).String())
-	}
-	cfg := corroservice.Config{
-		DB: corroservice.DBConfig{
-			Path:        filepath.Join(m.config.CorrosionDataDir, "store.db"),
-			SchemaPaths: []string{schemaPath},
-		},
-		Gossip: corroservice.GossipConfig{
-			Addr:      gossipAddr,
-			Bootstrap: bootstrap,
-			// Cap QUIC's MTU conservatively based on the minimum possible WireGuard MTU (1280) rather than this
-			// machine's actual (possibly larger) MTU. Gossip is small control-plane traffic where stability matters
-			// far more than throughput: a fixed small MTU keeps datagrams well within any machine's WireGuard link
-			// and avoids black-holing across heterogeneous underlays where the local MTU can't see the path MTU
-			// to a peer. The gossip (management) address is IPv6, so subtract the IPv6 (40) and UDP (8) headers.
-			MaxMTU:    uint32(network.MinWireGuardMTU - 48),
-			Plaintext: true,
-		},
-		API: corroservice.APIConfig{
-			Addr: m.config.CorrosionAPIAddr,
-			Authz: corroservice.APIAuthzConfig{
-				BearerToken: m.state.CorrosionAPIToken.String(),
-			},
-		},
-		Admin: corroservice.AdminConfig{
-			Path: m.config.CorrosionAdminSockPath,
-		},
-	}
-	// TODO: change file permissions to 0640 root:uncloud to emphasize the owner is the machine, not corrosion.
-	if err := cfg.Write(configPath, m.config.CorrosionUser); err != nil {
-		return fmt.Errorf("write corrosion config: %w", err)
-	}
-
-	if err := os.WriteFile(schemaPath, []byte(store.Schema), 0o644); err != nil {
-		return fmt.Errorf("write corrosion schema: %w", err)
-	}
-
-	return nil
-}
-
 // cleanup removes the machine resources and persistent state.
 func (m *Machine) cleanup() error {
 	var errs []error
 
-	m.mu.RLock()
-	clusterCtrl := m.clusterCtrl
-	m.mu.RUnlock()
-	if clusterCtrl != nil {
-		if err := clusterCtrl.Cleanup(); err != nil {
+	// Run has joined every cluster task before reset gets here.
+	if m.wgnet != nil {
+		if err := m.cleanupCluster(); err != nil {
 			errs = append(errs, fmt.Errorf("cleanup cluster resources: %w", err))
 		}
 	}
-
-	// Remove the corrosion service container.
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if err := m.config.CorrosionService.Cleanup(cleanupCtx); err != nil {
-		errs = append(errs, fmt.Errorf("cleanup corrosion service: %w", err))
-	}
-	cancel()
 
 	if err := os.RemoveAll(m.config.DataDir); err != nil {
 		errs = append(errs,
@@ -810,21 +429,6 @@ func (m *Machine) cleanup() error {
 	}
 
 	return errors.Join(errs...)
-}
-
-// CheckPrerequisites verifies if the machine meets all necessary system requirements to participate in the cluster.
-func (m *Machine) CheckPrerequisites(_ context.Context, _ *emptypb.Empty) (*pb.CheckPrerequisitesResponse, error) {
-	// Check DNS port (UDP) availability.
-	if err := checkDNSPortAvailable(); err != nil {
-		return &pb.CheckPrerequisitesResponse{
-			Satisfied: false,
-			Error:     err.Error(),
-		}, nil
-	}
-
-	return &pb.CheckPrerequisitesResponse{
-		Satisfied: true,
-	}, nil
 }
 
 // checkDNSPortAvailable verifies that DNS port 53/udp is available for Uncloud's embedded DNS service.
@@ -844,233 +448,6 @@ func checkDNSPortAvailable() error {
 	return nil
 }
 
-// InitCluster initialises a new cluster on the local machine with the provided network configuration.
-func (m *Machine) InitCluster(ctx context.Context, req *pb.InitClusterRequest) (*pb.InitClusterResponse, error) {
-	if m.Initialised() {
-		return nil, status.Error(codes.FailedPrecondition, "machine is already configured as a cluster member")
-	}
-	if req.MachineName != "" {
-		if err := api.ValidateMachineName(req.MachineName); err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-	}
-
-	clusterNetwork, err := req.Network.ToPrefix()
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid network: %v", err)
-	}
-
-	if err = m.cluster.Init(ctx, clusterNetwork); err != nil {
-		return nil, status.Errorf(codes.Internal, "init cluster: %v", err)
-	}
-	slog.Info("Cluster state initialised.", "network", clusterNetwork.String())
-
-	// Default the machine name to the machine's hostname when not explicitly provided.
-	machineName := req.MachineName
-	if machineName == "" {
-		hostname, _ := os.Hostname()
-		if machineName, err = cluster.DefaultMachineName(hostname, nil); err != nil {
-			return nil, status.Errorf(codes.Internal, "generate machine name: %v", err)
-		}
-	}
-
-	// Resolve the WireGuard listen port from the request, falling back to the default.
-	wgPort := uint16(req.WireguardPort)
-	if wgPort == 0 {
-		wgPort = network.DefaultWireGuardPort
-	}
-
-	wgMTU := int(req.WireguardMtu)
-	if wgMTU == 0 {
-		wgMTU = network.DetectMTU()
-	}
-
-	// Use explicitly provided WireGuard endpoints, or use the routable IPs on the machine and its public IP
-	// if not provided. The IPs are auto-detected.
-	var endpoints []*pb.IPPort
-	publicIP, pubIPErr := network.GetPublicIP()
-
-	if len(req.WireguardEndpoints) > 0 {
-		endpoints = req.WireguardEndpoints
-	} else {
-		ips, err := network.ListRoutableIPs()
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "list routable IPs: %v", err)
-		}
-		// Ignore the error if failed to get the public IP using API services.
-		if pubIPErr == nil && !slices.Contains(ips, publicIP) {
-			ips = append(ips, publicIP)
-		}
-
-		endpoints = make([]*pb.IPPort, len(ips))
-		for i, addr := range ips {
-			addrPort := netip.AddrPortFrom(addr, wgPort)
-			endpoints[i] = pb.NewIPPort(addrPort)
-		}
-	}
-
-	// Register the new machine in the cluster to populate the state and get its ID and subnet.
-	// Public and private keys have already been initialised in the machine state when it was created.
-	addReq := &pb.AddMachineRequest{
-		Name: machineName,
-		Network: &pb.NetworkConfig{
-			Endpoints: endpoints,
-			PublicKey: m.state.Network.PublicKey,
-		},
-	}
-	if req.GetPublicIp() != nil {
-		addReq.PublicIp = req.GetPublicIp()
-	} else if req.GetPublicIpAuto() && pubIPErr == nil {
-		addReq.PublicIp = pb.NewIP(publicIP)
-	}
-
-	addResp, err := m.cluster.AddMachineWithoutReadyCheck(ctx, addReq)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "add machine to cluster: %v", err)
-	}
-
-	subnet, err := addResp.Machine.Network.Subnet.ToPrefix()
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	manageIP, err := addResp.Machine.Network.ManagementIp.ToAddr()
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	// Update the machine state with the new cluster configuration. The machine owns its MachineInfo,
-	// so persist the data locally as the source of truth.
-	m.state.ID = addResp.Machine.Id
-	m.state.Name = addResp.Machine.Name
-	m.state.Network = &network.Config{
-		Subnet:        subnet,
-		ManagementIP:  manageIP,
-		WireGuardPort: int(wgPort),
-		MTU:           wgMTU,
-		PrivateKey:    m.state.Network.PrivateKey,
-		PublicKey:     m.state.Network.PublicKey,
-		Endpoints:     endpointsToAddrPorts(addResp.Machine.Network.Endpoints),
-	}
-	if addResp.Machine.PublicIp != nil {
-		m.state.PublicIP, _ = addResp.Machine.PublicIp.ToAddr()
-	}
-	if err = m.state.Save(); err != nil {
-		return nil, status.Errorf(codes.Internal, "save machine state: %v", err)
-	}
-	slog.Info("Cluster initialised with machine.", "id", m.state.ID, "machine", m.state.Name)
-	// Signal that the machine is initialised as a member of a cluster.
-	close(m.initialised)
-
-	resp := &pb.InitClusterResponse{
-		Machine: addResp.Machine,
-	}
-	return resp, nil
-}
-
-// JoinCluster configures the local machine to join an existing cluster.
-func (m *Machine) JoinCluster(_ context.Context, req *pb.JoinClusterRequest) (*emptypb.Empty, error) {
-	if m.Initialised() {
-		return nil, status.Error(codes.FailedPrecondition, "machine is already configured as a cluster member")
-	}
-
-	if req.Machine.Id == "" {
-		return nil, status.Error(codes.InvalidArgument, "machine ID not set")
-	}
-	if req.Machine.Name == "" {
-		return nil, status.Error(codes.InvalidArgument, "machine name not set")
-	}
-	if req.Machine.Network == nil {
-		return nil, status.Error(codes.InvalidArgument, "network not set")
-	}
-	if err := req.Machine.Network.Validate(); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid network config: %v", err)
-	}
-	if !m.state.Network.PublicKey.Equal(req.Machine.Network.PublicKey) {
-		return nil, status.Error(
-			codes.InvalidArgument, "public key in the request does not match the public key on the machine",
-		)
-	}
-
-	// Update the machine state with the provided cluster configuration.
-	subnet, _ := req.Machine.Network.Subnet.ToPrefix()
-	manageIP, _ := req.Machine.Network.ManagementIp.ToAddr()
-	var publicIP netip.Addr
-	if req.Machine.PublicIp != nil {
-		var err error
-		publicIP, err = req.Machine.PublicIp.ToAddr()
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "invalid public IP: %v", err)
-		}
-	}
-
-	// Resolve the WireGuard listen port from the request, falling back to the default.
-	wgPort := int(req.WireguardPort)
-	if wgPort == 0 {
-		wgPort = network.DefaultWireGuardPort
-	}
-
-	wgMTU := int(req.WireguardMtu)
-	if wgMTU == 0 {
-		wgMTU = network.DetectMTU()
-	}
-
-	// Update the machine state with the new cluster configuration. The machine owns its MachineInfo,
-	// so persist the data locally as the source of truth.
-	m.state.ID = req.Machine.Id
-	m.state.Name = req.Machine.Name
-	m.state.Network = &network.Config{
-		Subnet:        subnet,
-		ManagementIP:  manageIP,
-		WireGuardPort: wgPort,
-		MTU:           wgMTU,
-		PrivateKey:    m.state.Network.PrivateKey,
-		PublicKey:     m.state.Network.PublicKey,
-		Endpoints:     endpointsToAddrPorts(req.Machine.Network.Endpoints),
-	}
-	m.state.PublicIP = publicIP
-	m.state.MinStoreVersion = req.MinStoreVersion
-
-	// Build a peers config from other cluster machines.
-	m.state.Network.Peers = make([]network.PeerConfig, 0, len(req.OtherMachines))
-	for _, om := range req.OtherMachines {
-		if err := om.Network.Validate(); err != nil {
-			continue
-		}
-		omSubnet, _ := om.Network.Subnet.ToPrefix()
-		omManageIP, _ := om.Network.ManagementIp.ToAddr()
-		omEndpoints := make([]netip.AddrPort, len(om.Network.Endpoints))
-		for i, ep := range om.Network.Endpoints {
-			addrPort, _ := ep.ToAddrPort()
-			omEndpoints[i] = addrPort
-		}
-		peer := network.PeerConfig{
-			Subnet:       &omSubnet,
-			ManagementIP: omManageIP,
-			AllEndpoints: omEndpoints,
-			PublicKey:    om.Network.PublicKey,
-		}
-		if len(omEndpoints) > 0 {
-			peer.Endpoint = &omEndpoints[0]
-		}
-		m.state.Network.Peers = append(m.state.Network.Peers, peer)
-	}
-
-	if err := m.state.Save(); err != nil {
-		return nil, status.Errorf(codes.Internal, "save machine state: %v", err)
-	}
-	slog.Info(
-		"Machine configured to join the cluster.",
-		"id", m.state.ID,
-		"name", m.state.Name,
-		"subnet", m.state.Network.Subnet.String(),
-		"management_ip", m.state.Network.ManagementIP.String(),
-		"peers", len(m.state.Network.Peers),
-	)
-	// Signal that the machine is initialised as a member of a cluster.
-	close(m.initialised)
-
-	return &emptypb.Empty{}, nil
-}
-
 // endpointsToAddrPorts converts pb.IPPort endpoints to netip.AddrPort, skipping any that fail to parse.
 func endpointsToAddrPorts(endpoints []*pb.IPPort) []netip.AddrPort {
 	if len(endpoints) == 0 {
@@ -1085,35 +462,6 @@ func endpointsToAddrPorts(endpoints []*pb.IPPort) []netip.AddrPort {
 		addrPorts = append(addrPorts, ap)
 	}
 	return addrPorts
-}
-
-// Token returns the local machine's token that can be used for adding the machine to a cluster.
-func (m *Machine) Token(_ context.Context, _ *emptypb.Empty) (*pb.TokenResponse, error) {
-	if len(m.state.Network.PublicKey) == 0 {
-		return nil, status.Error(codes.FailedPrecondition, "public key is not set in machine state")
-	}
-
-	ips, err := network.ListRoutableIPs()
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "list routable IPs: %v", err)
-	}
-	publicIP, err := network.GetPublicIP()
-	// Ignore the error if failed to get the public IP using API services.
-	if err == nil && !slices.Contains(ips, publicIP) {
-		ips = append(ips, publicIP)
-	}
-	endpoints := make([]netip.AddrPort, len(ips))
-	for i, ip := range ips {
-		endpoints[i] = netip.AddrPortFrom(ip, uint16(m.state.Network.EffectiveWireGuardPort()))
-	}
-
-	token := NewToken(m.state.Network.PublicKey, publicIP, endpoints)
-	tokenStr, err := token.String()
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	return &pb.TokenResponse{Token: tokenStr}, nil
 }
 
 // Info returns the machine configuration and runtime details.
@@ -1145,10 +493,12 @@ func (m *Machine) Info(ctx context.Context) *pb.MachineInfo {
 		Id:   m.state.ID,
 		Name: m.state.Name,
 		Network: &pb.NetworkConfig{
-			Subnet:       pb.NewIPPrefix(m.state.Network.Subnet),
-			ManagementIp: pb.NewIP(m.state.Network.ManagementIP),
-			Endpoints:    endpoints,
-			PublicKey:    m.state.Network.PublicKey,
+			Subnet:        pb.NewIPPrefix(m.state.Network.Subnet),
+			ManagementIp:  pb.NewIP(m.state.Network.ManagementIP),
+			Endpoints:     endpoints,
+			PublicKey:     m.state.Network.PublicKey,
+			WireguardPort: int32(m.state.Network.EffectiveWireGuardPort()),
+			WireguardMtu:  int32(m.state.Network.MTU),
 		},
 		DaemonVersion: version.String(),
 		DockerVersion: dockerVersion,
@@ -1157,6 +507,7 @@ func (m *Machine) Info(ctx context.Context) *pb.MachineInfo {
 		OsPrettyName:  osName,
 		KernelVersion: kernelVersion,
 	}
+
 	if m.state.PublicIP.IsValid() {
 		info.PublicIp = pb.NewIP(m.state.PublicIP)
 	}
@@ -1164,48 +515,35 @@ func (m *Machine) Info(ctx context.Context) *pb.MachineInfo {
 	return info
 }
 
-// Deprecated: use InspectMachine instead.
-func (m *Machine) Inspect(ctx context.Context, _ *emptypb.Empty) (*pb.MachineInfo, error) {
-	return m.Info(ctx), nil
+// ListMachines includes unreachable members. Only the owner link can report presence.
+func (m *Machine) ListMachines(ctx context.Context, _ *emptypb.Empty) (*pb.ListMachinesResponse, error) {
+	select {
+	case <-m.clusterReady:
+	default:
+		return nil, status.Error(codes.Unavailable, "machine is not ready to serve cluster requests")
+	}
+	members, err := m.store.Members(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &pb.ListMachinesResponse{Machines: members}, nil
 }
 
 func (m *Machine) InspectMachine(ctx context.Context, _ *emptypb.Empty) (*pb.InspectMachineResponse, error) {
-	storeVersion, err := m.store.Version(ctx)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "get cluster store version: %v", err)
-	}
-
-	var rtts map[string]*pb.RTTStats
-	if m.Initialised() {
-		rtts, err = m.getMachineRTTs(ctx)
+	details := &pb.InspectMachineResponse{Machine: m.Info(ctx)}
+	select {
+	case <-m.postReady:
+		samples, err := m.waypost().RTTs(ctx)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read peer round-trip times: %w", err)
 		}
+		details.Rtts = make(map[string]*durationpb.Duration, len(samples))
+		for id, rtt := range samples {
+			details.Rtts[id] = durationpb.New(rtt)
+		}
+	default:
 	}
-
-	return &pb.InspectMachineResponse{
-		Machines: []*pb.MachineDetails{
-			{
-				// Metadata is injected by the gRPC proxy.
-				Machine:      m.Info(ctx),
-				StoreVersion: storeVersion,
-				Rtts:         rtts,
-			},
-		},
-	}, nil
-}
-
-func (m *Machine) WaitForStoreVersion(ctx context.Context, req *pb.WaitForStoreVersionRequest) (*emptypb.Empty, error) {
-	if err := m.store.WaitForVersion(ctx, req.MinVersion); err != nil {
-		if ctx.Err() != nil {
-			return nil, status.FromContextError(ctx.Err()).Err()
-		}
-		if errors.Is(err, store.ErrInvalidStoreVersion) {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return &emptypb.Empty{}, nil
+	return details, nil
 }
 
 // UpdateMachine updates the configuration of this machine in its local state (the source of truth) and syncs
@@ -1215,16 +553,11 @@ func (m *Machine) UpdateMachine(ctx context.Context, req *pb.UpdateMachineReques
 		return nil, status.Error(codes.FailedPrecondition, "machine is not configured as a cluster member")
 	}
 
-	if err := m.applyMachineUpdate(ctx, req); err != nil {
+	if err := m.applyMachineUpdate(req); err != nil {
 		return nil, err
 	}
 
-	m.mu.RLock()
-	clusterCtrl := m.clusterCtrl
-	m.mu.RUnlock()
-	if clusterCtrl != nil {
-		clusterCtrl.RequestMachineSync()
-	}
+	m.requestMachineSync()
 
 	info := m.Info(ctx)
 	slog.Info("Machine configuration updated.", "id", info.Id, "name", info.Name)
@@ -1233,7 +566,7 @@ func (m *Machine) UpdateMachine(ctx context.Context, req *pb.UpdateMachineReques
 
 // applyMachineUpdate validates the request and applies it to the local machine state under the write lock,
 // then persists the state to disk.
-func (m *Machine) applyMachineUpdate(ctx context.Context, req *pb.UpdateMachineRequest) error {
+func (m *Machine) applyMachineUpdate(req *pb.UpdateMachineRequest) error {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 
@@ -1243,7 +576,7 @@ func (m *Machine) applyMachineUpdate(ctx context.Context, req *pb.UpdateMachineR
 		}
 		// Check for duplicate names across the cluster, excluding this machine.
 		if *req.Name != m.state.Name {
-			machines, err := m.store.ListMachines(ctx)
+			machines, _, err := m.store.Machines()
 			if err != nil {
 				return status.Errorf(codes.Internal, "list machines: %v", err)
 			}
@@ -1285,40 +618,6 @@ func (m *Machine) applyMachineUpdate(ctx context.Context, req *pb.UpdateMachineR
 		return status.Errorf(codes.Internal, "save machine state: %v", err)
 	}
 	return nil
-}
-
-// getMachineRTTs retrieves round-trip times to other machines in the cluster.
-func (m *Machine) getMachineRTTs(ctx context.Context) (map[string]*pb.RTTStats, error) {
-	rtts, err := m.cluster.MemberRTTs()
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "get member rtts: %v", err)
-	}
-
-	// List machines to map IPs to Machine IDs.
-	machines, err := m.store.ListMachines(ctx)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "list machines: %v", err)
-	}
-
-	// Map Management IP -> Machine ID
-	ipToMachineID := make(map[netip.Addr]string)
-	for _, mach := range machines {
-		ip, _ := mach.Network.ManagementIp.ToAddr()
-		ipToMachineID[ip] = mach.Id
-	}
-
-	pbRTTs := make(map[string]*pb.RTTStats)
-	for _, stats := range rtts {
-		// Corrosion uses the management IP for gossip.
-		if mid, ok := ipToMachineID[stats.Addr.Addr()]; ok {
-			pbRTTs[mid] = &pb.RTTStats{
-				Median: durationpb.New(stats.Median),
-				StdDev: durationpb.New(stats.StdDev),
-			}
-		}
-	}
-
-	return pbRTTs, nil
 }
 
 // IsNetworkReady returns true if the Docker network is ready for containers.
@@ -1431,79 +730,25 @@ func (m *Machine) Reset(_ context.Context, _ *pb.ResetRequest) (*emptypb.Empty, 
 	return &emptypb.Empty{}, nil
 }
 
-// InspectService returns detailed information about a service and its containers stored in the cluster store.
-func (m *Machine) InspectService(
-	ctx context.Context, req *pb.InspectServiceRequest,
-) (*pb.InspectServiceResponse, error) {
-	opts := store.ListOptions{ServiceIDOrName: store.ServiceIDOrNameOptions{
-		ID:   req.Id,
-		Name: req.Id,
-	}}
-
-	records, err := m.store.ListContainers(ctx, opts)
+// ListReplicas uses the same local view as DNS and ingress.
+func (m *Machine) ListReplicas(_ *emptypb.Empty, stream grpc.ServerStreamingServer[pb.ReplicaStatus]) error {
+	records, _, err := m.store.Containers()
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "list containers: %v", err)
+		return err
 	}
-	if len(records) == 0 {
-		return nil, status.Error(codes.NotFound, "service not found")
-	}
-	// TODO: handle SyncStatus to return only trusted container statuses.
-	// TODO: handle multiple services with the same name but different IDs. This can happen when two services
-	//  with the same name are created concurrently on different machines.
-
-	containers := make([]*pb.Service_Container, len(records))
-	for i, r := range records {
-		containerJSON, err := json.Marshal(r.Container)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "marshal container: %v", err)
+	for _, r := range records {
+		status := &pb.ReplicaStatus{
+			MachineId: r.MachineID, Id: r.ID, ServiceId: r.ServiceID, ServiceName: r.ServiceName,
+			Mode: r.Mode, Image: r.Image, Ports: r.Ports, CustomIngress: r.Caddy != "", Healthy: r.Healthy, Hook: r.Hook,
 		}
-		containers[i] = &pb.Service_Container{
-			MachineId: r.MachineID,
-			Container: containerJSON,
+		if r.IP.IsValid() {
+			status.Address = r.IP.String()
 		}
-	}
-
-	ctr := records[0].Container
-	svc := &pb.Service{
-		Id:         ctr.ServiceID(),
-		Name:       ctr.ServiceName(),
-		Mode:       ctr.ServiceMode(),
-		Containers: containers,
-	}
-	return &pb.InspectServiceResponse{Service: svc}, nil
-}
-
-// InspectHubTunnel streams the state of the tunnel connecting the machine to Hub. It sends only the current state
-// unless the request asks to watch it.
-func (m *Machine) InspectHubTunnel(
-	req *pb.InspectHubTunnelRequest, stream grpc.ServerStreamingServer[pb.HubTunnel],
-) error {
-	if !m.Initialised() {
-		return status.Error(codes.FailedPrecondition, "machine is not configured as a cluster member")
-	}
-
-	m.mu.RLock()
-	clusterCtrl := m.clusterCtrl
-	m.mu.RUnlock()
-	if clusterCtrl == nil {
-		return status.Error(codes.Unavailable, "cluster controller is not running")
-	}
-
-	for {
-		s, changed := clusterCtrl.hubCtrl.Status()
-		if err := stream.Send(s.Proto()); err != nil {
+		if err := stream.Send(status); err != nil {
 			return err
 		}
-		if !req.Watch {
-			return nil
-		}
-
-		select {
-		case <-changed:
-		case <-stream.Context().Done():
-			return nil
-		}
 	}
+	return nil
 }
 
 // logsHeartbeatInterval is the interval at which heartbeat entries are sent when there are no logs to stream.
@@ -1531,11 +776,6 @@ func (m *Machine) MachineLogs(
 		// These run as systemd units whose names match the service name.
 		logsCh, err = journal.Logs(ctx, req.Id, opts)
 		log = log.With("unit", req.Id)
-	case api.SystemServiceCorrosion:
-		// Corrosion runs as a daemon-managed container, not a systemd unit, so read its logs
-		// from the container, the same way `uc logs` does for service containers.
-		logsCh, err = m.dockerService.ContainerLogs(ctx, corroservice.ContainerName, opts)
-		log = log.With("container", corroservice.ContainerName)
 	default:
 		return status.Errorf(codes.InvalidArgument, "unsupported system service %q; supported services: %s",
 			req.Id, strings.Join(api.SystemServices, ", "))

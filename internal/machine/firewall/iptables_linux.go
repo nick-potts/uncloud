@@ -3,14 +3,10 @@ package firewall
 import (
 	"fmt"
 	"log/slog"
-	"net/netip"
 	"strconv"
 	"strings"
 
 	"github.com/docker/docker/libnetwork/iptables"
-	"github.com/psviderski/uncloud/internal/machine/constants"
-	"github.com/psviderski/uncloud/internal/machine/corroservice"
-	"github.com/psviderski/uncloud/internal/machine/network"
 )
 
 const (
@@ -19,13 +15,12 @@ const (
 )
 
 // ConfigureIptablesChains sets up custom iptables chains and initial firewall rules for Uncloud networking.
-func ConfigureIptablesChains(machineIP netip.Addr, wgPort int) error {
+func ConfigureIptablesChains(wgPort int) error {
 	if err := createIptablesChains(); err != nil {
 		return err
 	}
 
 	ipt4 := iptables.GetIptable(iptables.IPv4)
-	ipt6 := iptables.GetIptable(iptables.IPv6)
 
 	// Allow WireGuard traffic to the machine.
 	acceptWireGuardRule := []string{
@@ -33,41 +28,8 @@ func ConfigureIptablesChains(machineIP netip.Addr, wgPort int) error {
 		"--dport", strconv.Itoa(wgPort),
 		"-j", "ACCEPT",
 	}
-	// Allow cluster machines to access the unregistry (embedded image registry) on the machine to push/pull images.
-	// TODO: allow access only from the machine IPs (10.210.N.1) but not the containers running on them. Use ipset?
-	acceptUnregistryRule := []string{
-		"-i", network.WireGuardInterfaceName,
-		"-d", machineIP.String(),
-		"-p", "tcp",
-		"--dport", strconv.Itoa(constants.UnregistryPort),
-		"-j", "ACCEPT",
-	}
-	for _, rule := range [][]string{acceptUnregistryRule, acceptWireGuardRule} {
-		if err := ipt4.ProgramRule(iptables.Filter, UncloudInputChain, iptables.Insert, rule); err != nil {
-			return fmt.Errorf("insert iptables rule '%s': %w", strings.Join(rule, " "), err)
-		}
-	}
-
-	// Allow cluster machines to access the Uncloud API via the management IPv6 WireGuard network.
-	acceptMachineAPIRule := []string{
-		"-i", network.WireGuardInterfaceName,
-		"-s", "fdcc::/16",
-		"-p", "tcp",
-		"--dport", strconv.Itoa(constants.UncloudAPIPort),
-		"-j", "ACCEPT",
-	}
-	// Allow Corrosion gossip traffic from cluster machines via the management IPv6 WireGuard network.
-	acceptCorrosionGossipRule := []string{
-		"-i", network.WireGuardInterfaceName,
-		"-s", "fdcc::/16",
-		"-p", "udp",
-		"--dport", strconv.Itoa(corroservice.DefaultGossipPort),
-		"-j", "ACCEPT",
-	}
-	for _, rule := range [][]string{acceptMachineAPIRule, acceptCorrosionGossipRule} {
-		if err := ipt6.ProgramRule(iptables.Filter, UncloudInputChain, iptables.Insert, rule); err != nil {
-			return fmt.Errorf("insert ip6tables rule '%s': %w", strings.Join(rule, " "), err)
-		}
+	if err := ipt4.ProgramRule(iptables.Filter, UncloudInputChain, iptables.Insert, acceptWireGuardRule); err != nil {
+		return fmt.Errorf("allow WireGuard traffic: %w", err)
 	}
 
 	return nil

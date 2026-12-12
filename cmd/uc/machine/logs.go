@@ -26,7 +26,6 @@ func NewLogsCommand() *cobra.Command {
 Use -m to restrict to specific machines.
 
 Supported services:
-  corrosion  the Corrosion distributed state store
   docker     the Docker daemon
   uncloud    the Uncloud daemon
 
@@ -39,7 +38,7 @@ If no services are specified, streams logs from the uncloud service.`,
   uc machine logs -f uncloud
 
   # View logs from multiple services.
-  uc machine logs uncloud docker corrosion
+  uc machine logs uncloud docker
 
   # Show last 20 lines per machine (default is 100).
   uc machine logs -n 20 docker
@@ -51,7 +50,7 @@ If no services are specified, streams logs from the uncloud service.`,
   uc machine logs --since 3h --until 1h30m docker
 
   # View logs only from specific machines.
-  uc machine logs -m machine1,machine2 uncloud corrosion`,
+  uc machine logs -m machine1,machine2 uncloud`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
 			return runLogs(cmd.Context(), uncli, args, options)
@@ -99,9 +98,7 @@ func runLogs(ctx context.Context, uncli *cli.CLI, services []string, opts logs.O
 	}
 
 	// Resolve machine records for the formatter's column width computation.
-	machines, err := c.ListMachines(ctx, &api.MachineFilter{
-		NamesOrIDs: logsOpts.Machines,
-	})
+	machines, err := c.ListMachines(ctx, logsOpts.Machines)
 	if err != nil {
 		return fmt.Errorf("list machines: %w", err)
 	}
