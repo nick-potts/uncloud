@@ -25,28 +25,40 @@ func Visit(ctx context.Context, dir, entry string) (*Client, error) {
 	if dir == "" || entry == "" {
 		return nil, errors.New("set both UNCLOUD_WAYPOST_DIR and UNCLOUD_WAYPOST_ENTRY")
 	}
+
 	visit, err := waypost.Visit(ctx, dir, entry)
 	if err != nil {
 		return nil, fmt.Errorf("visit through %s: %w", entry, err)
 	}
-	c := &connections{visit: visit, peers: make(map[string]*grpc.ClientConn)}
+
+	conns := &connections{
+		visit: visit,
+		peers: make(map[string]*grpc.ClientConn),
+	}
 	for _, id := range visit.Names() {
-		conn, err := transport.NewConn("passthrough:///machine", grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return visit.Dial(ctx, id) }))
+		conn, err := transport.NewConn(
+			"passthrough:///machine",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return visit.Dial(ctx, id)
+			}),
+		)
 		if err != nil {
-			c.Close()
+			conns.Close()
 			return nil, err
 		}
-		c.peers[id] = conn
+		conns.peers[id] = conn
 	}
-	c.entry = c.peers[entry]
-	if c.entry == nil {
-		c.Close()
+
+	conns.entry = conns.peers[entry]
+	if conns.entry == nil {
+		conns.Close()
 		return nil, fmt.Errorf("entry %q is not an invited machine", entry)
 	}
-	client := newClient(c)
-	client.operatorDir = dir
-	return client, nil
+
+	cli := newClient(conns)
+	cli.operatorDir = dir
+	return cli, nil
 }
 
 // Assignments returns the signed allocations from the start of this visit.
@@ -83,9 +95,9 @@ func (c *connections) Close() error {
 
 type destination struct{}
 
-// MachineContext selects the destination locally. No routing metadata crosses the connection.
-func MachineContext(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, destination{}, id)
+// MachineContext selects a machine by name or ID without forwarding the request through the entry machine.
+func MachineContext(ctx context.Context, nameOrID string) context.Context {
+	return context.WithValue(ctx, destination{}, nameOrID)
 }
 
 func (c *connections) connection(ctx context.Context) (*grpc.ClientConn, error) {
@@ -93,39 +105,41 @@ func (c *connections) connection(ctx context.Context) (*grpc.ClientConn, error) 
 	if target == nil {
 		return c.entry, nil
 	}
-	id, ok := target.(string)
-	if !ok || id == "" {
+	nameOrID, ok := target.(string)
+	if !ok || nameOrID == "" {
 		return nil, status.Error(codes.InvalidArgument, "one machine required")
 	}
-	if conn := c.peers[id]; conn != nil {
-		return conn, nil
-	}
+
 	if c.peers == nil {
 		local, err := pb.NewObservationsClient(c.entry).InspectMachine(ctx, &emptypb.Empty{})
 		if err != nil {
 			return nil, err
 		}
-		if id == local.Machine.Id || id == local.Machine.Name {
+		if nameOrID == local.Machine.Id || nameOrID == local.Machine.Name {
 			return c.entry, nil
 		}
-		return nil, status.Errorf(codes.Unavailable, "machine %q requires a Waypost connection", id)
+		return nil, status.Errorf(codes.Unavailable, "machine %q requires a Waypost connection", nameOrID)
 	}
-	machines, err := c.resolve(ctx, []string{id})
+
+	if conn := c.peers[nameOrID]; conn != nil {
+		return conn, nil
+	}
+	machines, err := c.resolve(ctx, []string{nameOrID})
 	if err != nil {
 		return nil, err
 	}
 	conn := c.peers[machines[0].Machine.Id]
 	if conn == nil {
-		return nil, status.Errorf(codes.NotFound, "machine %q is not invited", id)
+		return nil, status.Errorf(codes.NotFound, "machine %q is not invited", nameOrID)
 	}
 	return conn, nil
 }
 
-func (c *connections) resolve(ctx context.Context, names []string) (api.MachineMembersList, error) {
+func (c *connections) resolve(ctx context.Context, namesOrIDs []string) (api.MachineMembersList, error) {
 	list := c.introduction.Load()
 	// IDs are stable for the visit. A human name can change during it.
-	for _, name := range names {
-		if c.peers[name] == nil {
+	for _, nameOrID := range namesOrIDs {
+		if c.peers[nameOrID] == nil {
 			list = nil
 			break
 		}
@@ -137,16 +151,18 @@ func (c *connections) resolve(ctx context.Context, names []string) (api.MachineM
 			return nil, err
 		}
 	}
-	if len(names) == 0 {
+
+	if len(namesOrIDs) == 0 {
 		missing := maps.Clone(c.peers)
-		for _, m := range list.Machines {
-			delete(missing, m.Machine.Id)
+		for _, member := range list.Machines {
+			delete(missing, member.Machine.Id)
 		}
 		for id := range missing {
 			return nil, status.Errorf(codes.Unavailable, "missing machine profile for invited member %s", id)
 		}
 	}
-	machines, err := selectMembers(list.Machines, names)
+
+	machines, err := selectMembers(list.Machines, namesOrIDs)
 	if err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
@@ -174,18 +190,25 @@ func (c *connections) Invoke(ctx context.Context, method string, req, reply any,
 
 // Each selected owner contributes one ordinary result, including on failure.
 // Keep the directory order. The caller decides whether partial success is useful.
-func onMachines[T any](ctx context.Context, cli *Client, names []string, call func(context.Context) (T, error)) ([]api.Result[T], error) {
-	machines, err := cli.conn.resolve(ctx, names)
+func onMachines[T any](
+	ctx context.Context, cli *Client, namesOrIDs []string, call func(context.Context) (T, error),
+) ([]api.Result[T], error) {
+	machines, err := cli.conn.resolve(ctx, namesOrIDs)
 	if err != nil {
 		return nil, err
 	}
+
 	results := make([]api.Result[T], len(machines))
 	var wg sync.WaitGroup
 	for i, member := range machines {
-		m := member.Machine
+		machine := member.Machine
 		wg.Go(func() {
-			value, err := call(MachineContext(ctx, m.Id))
-			results[i] = api.Result[T]{Machine: m, Value: value, Err: err}
+			value, err := call(MachineContext(ctx, machine.Id))
+			results[i] = api.Result[T]{
+				Machine: machine,
+				Value:   value,
+				Err:     err,
+			}
 		})
 	}
 	wg.Wait()
