@@ -1,93 +1,17 @@
 package client
 
 import (
-	"context"
 	"testing"
 
-	"github.com/distribution/reference"
-	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestLatestCaddyImage(t *testing.T) {
-	t.Parallel()
-
-	image, err := latestCaddyImage(context.Background())
-	require.NoError(t, err)
-
-	assert.Regexp(t, `^ghcr\.io/unlabs-dev/caddy-uncloud:0\.\d+\.\d+$`, reference.FamiliarString(image))
-}
-
-func TestLatestCaddyTag(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range []struct {
-		name string
-		tags []string
-		want string
-	}{
-		{name: "empty", want: "latest"},
-		{name: "semantic ordering", tags: []string{"0.1.9", "0.1.11", "0.1.10", "0.1.2"}, want: "0.1.11"},
-		{name: "newest minor version", tags: []string{"0.1.3", "0.2.0", "0.0.9"}, want: "0.2.0"},
-		{name: "ignore newer major versions", tags: []string{"1.0.0", "0.1.3", "2.3.4", "1.0.1"}, want: "0.1.3"},
-		{name: "ignore variants", tags: []string{
-			"latest", "0.1.4-rc.1", "0.1.4-alpine", "0.1", "v0.1.4", "1.0.0-rc.1", "0.1.3",
-		}, want: "0.1.3"},
-		{name: "no stable version", tags: []string{"builder", "0.1.4-beta.1"}, want: "latest"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, latestCaddyTag(tt.tags))
-		})
-	}
-}
-
-func TestDefaultCaddyConfig_UsesUncloudStorage(t *testing.T) {
-	t.Parallel()
-
-	assert.Equal(t, CaddyStorageUncloud, CaddyStorageModule(DefaultCaddyConfig))
-}
-
-func TestCaddyStorageModule(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range []struct {
-		name   string
-		config string
-		want   string
-	}{
-		{name: "empty config", want: CaddyStorageFileSystem},
-		{name: "no storage option", config: "{\n\tdebug\n}", want: CaddyStorageFileSystem},
-		{name: "uncloud", config: "{\n\tstorage uncloud\n}", want: CaddyStorageUncloud},
-		{name: "uncloud with options", config: "{\n\tstorage uncloud {\n\t\tfoo bar\n\t}\n}", want: CaddyStorageUncloud},
-		{name: "spaces around", config: "{\n    storage   uncloud  \n}", want: CaddyStorageUncloud},
-		{name: "other module", config: "{\n\tstorage redis\n}", want: "redis"},
-		{name: "explicit file system", config: "{\n\tstorage file_system /data\n}", want: CaddyStorageFileSystem},
-		{name: "commented out", config: "{\n\t# storage uncloud\n}", want: CaddyStorageFileSystem},
-		{name: "similar option", config: "{\n\tstorage_clean_interval 24h\n}", want: CaddyStorageFileSystem},
-		{name: "no module on the same line", config: "{\n\tstorage\n\tdebug\n}", want: CaddyStorageFileSystem},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, CaddyStorageModule(tt.config))
-		})
-	}
-}
-
-func TestIsDefaultCaddyImage(t *testing.T) {
-	t.Parallel()
-
-	assert.True(t, IsDefaultCaddyImage("ghcr.io/unlabs-dev/caddy-uncloud"))
-	assert.True(t, IsDefaultCaddyImage("ghcr.io/unlabs-dev/caddy-uncloud:0.1.3"))
-	assert.False(t, IsDefaultCaddyImage("caddy:2.11.4"))
-	assert.False(t, IsDefaultCaddyImage("example.com/unlabs-dev/caddy-uncloud:0.1.3"))
-	assert.False(t, IsDefaultCaddyImage(""))
-}
-
 func TestIsNewerCaddyImage(t *testing.T) {
 	t.Parallel()
 
-	const repo = "ghcr.io/unlabs-dev/caddy-uncloud"
+	const repo = "caddy"
 	for _, tt := range []struct {
 		name  string
 		image string
@@ -99,7 +23,7 @@ func TestIsNewerCaddyImage(t *testing.T) {
 		{name: "same", image: repo + ":0.1.3", other: repo + ":0.1.3"},
 		{name: "older", image: repo + ":0.1.2", other: repo + ":0.1.3"},
 		{name: "different repo", image: "example.com/custom:1.0.0", other: repo + ":0.1.3"},
-		{name: "official image", image: "caddy:2.11.4", other: repo + ":0.1.3"},
+		{name: "official image", image: "docker.io/library/caddy:2.11.10-alpine", other: CaddyImage, want: true},
 		{name: "tag without version", image: repo + ":latest", other: repo + ":0.1.3"},
 		{name: "no tag", image: repo, other: repo + ":0.1.3"},
 		{name: "fallback to latest tag", image: repo + ":1.0.0", other: repo + ":latest"},
@@ -111,7 +35,7 @@ func TestIsNewerCaddyImage(t *testing.T) {
 	}
 }
 
-func TestCaddyClientNewDeployment(t *testing.T) {
+func TestCaddyServiceSpec(t *testing.T) {
 	t.Parallel()
 
 	const customImage = "example.com/caddy:1.2.3"
@@ -164,74 +88,60 @@ func TestCaddyClientNewDeployment(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &CaddyClient{client: &Client{}}
-			d, err := c.NewDeployment(context.Background(), tt.opts)
+			spec, err := tt.opts.ServiceSpec()
 			require.NoError(t, err)
 
-			assert.Equal(t, tt.wantConfig, d.Spec.CaddyConfig())
-			assert.Equal(t, tt.wantLabels, d.Spec.Labels)
+			assert.Equal(t, tt.wantConfig, spec.CaddyConfig())
+			assert.Equal(t, tt.wantLabels, spec.Labels)
 		})
 	}
 
-	t.Run("official image needs a config without cluster storage", func(t *testing.T) {
-		c := &CaddyClient{client: &Client{}}
-		_, err := c.NewDeployment(context.Background(), CaddyDeploymentOptions{Image: "caddy:2.11.4"})
-		require.ErrorContains(t, err, "doesn't support 'storage uncloud'")
-
-		_, err = c.NewDeployment(context.Background(), CaddyDeploymentOptions{Image: "caddy:2.11.4", Config: new("")})
+	t.Run("stock image uses persistent local data without daemon access", func(t *testing.T) {
+		spec, err := CaddyDeploymentOptions{}.ServiceSpec()
 		require.NoError(t, err)
+		assert.Equal(t, "caddy:2.11.9-alpine", spec.Container.Image)
+		assert.Empty(t, spec.CaddyConfig())
+		assert.Contains(t, spec.Container.VolumeMounts, api.VolumeMount{VolumeName: "data", ContainerPath: "/data"})
+		for _, mount := range spec.Container.VolumeMounts {
+			assert.NotEqual(t, "/run/uncloud/api", mount.ContainerPath)
+		}
 	})
 }
 
-func TestValidateCaddyImageStorage(t *testing.T) {
-	t.Parallel()
-
-	const storageConfig = "{\n\tstorage uncloud\n}"
-	for _, tt := range []struct {
-		name    string
-		image   string
-		config  string
-		wantErr bool
-	}{
-		{name: "official image with uncloud storage", image: "caddy:2.11.4", config: storageConfig, wantErr: true},
-		{name: "official image with registry", image: "docker.io/library/caddy:2", config: storageConfig, wantErr: true},
-		{name: "official image without config", image: "caddy:2.11.4"},
-		{name: "official image with other config", image: "caddy:2.11.4", config: "{\n\tdebug\n}"},
-		{name: "default image with uncloud storage", image: CaddyImage + ":0.1.3", config: storageConfig},
-		{name: "custom image with uncloud storage", image: "example.com/caddy:1", config: storageConfig},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateCaddyImageStorage(tt.image, tt.config)
-			if tt.wantErr {
-				require.ErrorContains(t, err, "doesn't support 'storage uncloud'")
-			} else {
-				require.NoError(t, err)
-			}
-		})
+func TestCaddyRejectsLegacyStorage(t *testing.T) {
+	for _, image := range []string{"", "caddy:2", "example.com/custom:1"} {
+		for _, config := range []string{"{\n storage uncloud\n}", "{\n\tstorage   uncloud {\n }\n}", "storage \"uncloud\"", "\"storage\" uncloud"} {
+			_, err := CaddyDeploymentOptions{Image: image, Config: &config}.ServiceSpec()
+			require.ErrorContains(t, err, "storage uncloud")
+		}
+	}
+	for _, config := range []string{"# storage uncloud", "storage file_system /data", "storage redis", "storage_clean_interval 24h"} {
+		_, err := CaddyDeploymentOptions{Image: "example.com/custom:1", Config: &config}.ServiceSpec()
+		require.NoError(t, err)
 	}
 }
 
-func TestOutdatedCaddyDaemons(t *testing.T) {
+func TestCaddyStorageModule(t *testing.T) {
 	t.Parallel()
 
-	machine := func(name, version string) *pb.MachineMember {
-		return &pb.MachineMember{Machine: &pb.MachineInfo{Name: name, DaemonVersion: version}}
+	for _, tt := range []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{name: "empty config", want: "file_system"},
+		{name: "no storage option", config: "{\n\tdebug\n}", want: "file_system"},
+		{name: "uncloud", config: "{\n\tstorage uncloud\n}", want: "uncloud"},
+		{name: "uncloud with options", config: "{\n\tstorage uncloud {\n\t\tfoo bar\n\t}\n}", want: "uncloud"},
+		{name: "spaces around", config: "{\n    storage   uncloud  \n}", want: "uncloud"},
+		{name: "other module", config: "{\n\tstorage redis\n}", want: "redis"},
+		{name: "explicit file system", config: "{\n\tstorage file_system /data\n}", want: "file_system"},
+		{name: "commented out", config: "{\n\t# storage uncloud\n}", want: "file_system"},
+		{name: "similar option", config: "{\n\tstorage_clean_interval 24h\n}", want: "file_system"},
+		{name: "no module on the same line", config: "{\n\tstorage\n\tdebug\n}", want: "file_system"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, api.CaddyStorageModule(tt.config))
+		})
 	}
-
-	assert.Equal(t, []string{"old (0.21.0)", "older (0.20.0)", "unsupported (0.9.3)"},
-		outdatedCaddyDaemons(api.MachineMembersList{
-			machine("old", "0.21.0"),
-			machine("older", "0.20.0"),
-			machine("unsupported", "0.9.3"),
-			machine("no-version", ""),
-			machine("required", "0.22.0"),
-			machine("newer", "0.23.1"),
-			machine("major", "1.0.0"),
-			machine("nightly", "0.22.0-nightly-abc1234"),
-			machine("old-dev-build", "v0.21.0-5-g6c7ddeb-dirty"),
-			machine("local-build", "999.0.0-dev"),
-			machine("not-semver", "6c7ddeb"),
-		}))
-	assert.Empty(t, outdatedCaddyDaemons(api.MachineMembersList{machine("required", "0.22.0")}))
-	assert.Empty(t, outdatedCaddyDaemons(nil))
 }

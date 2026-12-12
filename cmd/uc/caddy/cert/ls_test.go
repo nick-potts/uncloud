@@ -68,7 +68,7 @@ func TestPrintCertificates_Empty(t *testing.T) {
 		output string
 		want   string
 	}{
-		{output: "", want: "No Caddy certificates found in cluster storage.\n"},
+		{output: "", want: "No Caddy certificates found in local storage.\n"},
 		{output: "json", want: "[]\n"},
 	} {
 		var out bytes.Buffer

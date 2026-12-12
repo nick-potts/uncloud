@@ -1,23 +1,21 @@
-package caddystorage
+package caddyconfig
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"math/big"
 	"net"
-	"slices"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/caddyserver/certmagic"
-	"github.com/psviderski/uncloud/internal/machine/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -39,18 +37,18 @@ func TestServerListCertificates(t *testing.T) {
 			storage := newCertificateStorage(t)
 			raw := json.RawMessage(`{"unknown_issuer_field":true}`)
 			storage.add(t, key, bundle, sans, raw)
-			storage.keys = append(storage.keys, "certificates", "certificates/local", "certificates/local/app.crt",
-				"certificates/local/app/wrong.crt", "certificates/local/app/app.crt/extra.crt",
-				"pki/authorities/local/root.crt", "ocsp/certificate")
+			for _, name := range []string{"certificates/local/app.crt", "certificates/local/app/wrong.crt",
+				"certificates/local/app/app.crt/extra.crt", "pki/authorities/local/root.crt", "ocsp/certificate"} {
+				storage.add(t, name, bundle, sans, raw)
+			}
 
-			resp, err := NewServer(storage).ListCertificates(t.Context(), &emptypb.Empty{})
+			resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
 			require.NoError(t, err)
 			require.Len(t, resp.Certificates, 1)
 			cert := resp.Certificates[0]
 			assert.Equal(t, sans[0], cert.San)
 			assert.Equal(t, bundle, cert.Chain, "PEM must be returned unchanged")
 			assert.Equal(t, []byte(raw), cert.IssuerData)
-			assert.Equal(t, []string{key, strings.TrimSuffix(key, ".crt") + ".json"}, storage.loads)
 		})
 	}
 }
@@ -66,7 +64,7 @@ func TestServerListCertificates_PreservesIssuerData(t *testing.T) {
 			storage := newCertificateStorage(t)
 			storage.add(t, "certificates/custom/app/app.crt", bundle, []string{"app"}, json.RawMessage(raw))
 
-			resp, err := NewServer(storage).ListCertificates(t.Context(), &emptypb.Empty{})
+			resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
 			require.NoError(t, err)
 			require.Len(t, resp.Certificates, 1)
 			assert.Equal(t, raw, string(resp.Certificates[0].IssuerData))
@@ -81,7 +79,7 @@ func TestServerListCertificates_OrderingAndDuplicates(t *testing.T) {
 	storage.add(t, certmagic.StorageKeys.SiteCert("a-issuer", "z.example.com"), bundle, []string{"z.example.com"}, nil)
 	storage.add(t, certmagic.StorageKeys.SiteCert("b-issuer", "z.example.com"), bundle, []string{"z.example.com"}, nil)
 
-	resp, err := NewServer(storage).ListCertificates(t.Context(), &emptypb.Empty{})
+	resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
 	require.NoError(t, err)
 	require.Len(t, resp.Certificates, 3)
 	certs := resp.Certificates
@@ -95,27 +93,33 @@ func TestServerListCertificates_OrderingAndDuplicates(t *testing.T) {
 func TestServerListCertificates_SkipsUnreadableEntries(t *testing.T) {
 	bundle, _, _ := certificateFixture(t, &x509.Certificate{})
 	const badKey = "certificates/local/bad/bad.crt"
-	const metaKey = "certificates/local/bad/bad.json"
 	for _, tt := range []struct {
-		name   string
-		change func(*certificateStorageStub)
+		name, extension, content string
 	}{
-		{"missing chain", func(s *certificateStorageStub) { delete(s.values, badKey) }},
-		{"chain read failure", func(s *certificateStorageStub) { s.loadErrors[badKey] = errors.New("offline") }},
-		{"missing metadata", func(s *certificateStorageStub) { delete(s.values, metaKey) }},
-		{"metadata read failure", func(s *certificateStorageStub) { s.loadErrors[metaKey] = errors.New("offline") }},
-		{"invalid JSON", func(s *certificateStorageStub) { s.values[metaKey] = []byte("{") }},
-		{"missing SAN", func(s *certificateStorageStub) { s.values[metaKey] = []byte(`{}`) }},
-		{"empty first SAN", func(s *certificateStorageStub) { s.values[metaKey] = []byte(`{"sans":["","app"]}`) }},
-		{"blank first SAN", func(s *certificateStorageStub) { s.values[metaKey] = []byte(`{"sans":[" "]}`) }},
+		{"missing chain", ".crt", ""},
+		{"missing metadata", ".json", ""},
+		{"symlink to key", ".crt", "symlink"},
+		{"metadata symlink", ".json", "symlink"},
+		{"invalid JSON", ".json", "{"},
+		{"missing SAN", ".json", `{}`},
+		{"empty first SAN", ".json", `{"sans":["","app"]}`},
+		{"blank first SAN", ".json", `{"sans":[" "]}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			storage := newCertificateStorage(t)
 			storage.add(t, badKey, bundle, []string{"bad"}, nil)
 			storage.add(t, "certificates/local/good/good.crt", bundle, []string{"good"}, nil)
-			tt.change(storage)
+			path := filepath.Join(storage.dir, strings.TrimSuffix(badKey, ".crt")+tt.extension)
+			require.NoError(t, os.Remove(path))
+			switch tt.content {
+			case "symlink":
+				require.NoError(t, os.Symlink("bad.key", path))
+			case "":
+			default:
+				require.NoError(t, os.WriteFile(path, []byte(tt.content), 0600))
+			}
 
-			resp, err := NewServer(storage).ListCertificates(t.Context(), &emptypb.Empty{})
+			resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
 			require.NoError(t, err)
 			require.Len(t, resp.Certificates, 1)
 			assert.Equal(t, "good", resp.Certificates[0].San)
@@ -124,84 +128,51 @@ func TestServerListCertificates_SkipsUnreadableEntries(t *testing.T) {
 
 	t.Run("all entries unreadable", func(t *testing.T) {
 		storage := newCertificateStorage(t)
-		storage.keys = []string{badKey}
-		resp, err := NewServer(storage).ListCertificates(t.Context(), &emptypb.Empty{})
+		storage.add(t, badKey, bundle, nil, nil)
+		resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
 		require.NoError(t, err)
 		assert.Empty(t, resp.Certificates)
 	})
 }
 
+func TestServerListCertificates_RefusesLegacyInventory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Caddyfile"), []byte("{\n storage uncloud\n}"), 0600))
+	_, err := NewServer(NewService(dir), nil).ListCertificates(t.Context(), &emptypb.Empty{})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.ErrorContains(t, err, "storage uncloud")
+}
+
 func TestServerListCertificates_ListErrors(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		storage := newCertificateStorage(t)
-		if fail {
-			storage.listError = errors.New("offline")
-		}
-
-		resp, err := NewServer(storage).ListCertificates(t.Context(), &emptypb.Empty{})
-		assert.Empty(t, storage.loads)
-		if fail {
-			assert.Nil(t, resp)
-			assert.Equal(t, codes.Internal, status.Code(err))
-		} else {
-			require.NoError(t, err)
-			assert.Empty(t, resp.Certificates)
-		}
-	}
+	storage := newCertificateStorage(t)
+	resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
+	require.NoError(t, err)
+	assert.Empty(t, resp.Certificates)
+	require.NoError(t, os.WriteFile(storage.dir, nil, 0600))
+	_, err = storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
+	assert.Equal(t, codes.Internal, status.Code(err))
 }
 
-// Only reads are implemented. Unexpected writes panic through the nil embedded Keyspace.
-type certificateStorageStub struct {
-	*store.Keyspace
-	t          *testing.T
-	keys       []string
-	values     map[string][]byte
-	loads      []string
-	listCalls  int
-	listError  error
-	loadErrors map[string]error
-	onLoad     func(string)
+type certificateStorage struct {
+	server *Server
+	dir    string
 }
 
-func newCertificateStorage(t *testing.T) *certificateStorageStub {
-	return &certificateStorageStub{t: t, values: make(map[string][]byte), loadErrors: make(map[string]error)}
+func newCertificateStorage(t *testing.T) certificateStorage {
+	dir := t.TempDir()
+	return certificateStorage{NewServer(NewService(dir), nil), filepath.Join(dir, "caddy")}
 }
 
-func (s *certificateStorageStub) add(t *testing.T, key string, bundle []byte, sans []string, issuerData json.RawMessage) {
+func (s certificateStorage) add(t *testing.T, key string, bundle []byte, sans []string, issuerData json.RawMessage) {
 	t.Helper()
-	metaKey := strings.TrimSuffix(key, ".crt") + ".json"
-	keyKey := strings.TrimSuffix(key, ".crt") + ".key"
 	meta, err := json.Marshal(certmagic.CertificateResource{SANs: sans, IssuerData: issuerData})
 	require.NoError(t, err)
-	s.keys = append(s.keys, key, metaKey, keyKey)
-	s.values[key], s.values[metaKey], s.values[keyKey] = bundle, meta, []byte("must not read private keys")
-}
-
-func (s *certificateStorageStub) List(ctx context.Context, prefix string, opts store.KeyspaceListOptions) ([]store.Record, error) {
-	s.listCalls++
-	assert.Equal(s.t, "certificates/", prefix)
-	assert.True(s.t, opts.KeysOnly, "listing must not fetch private key values")
-	var records []store.Record
-	for _, key := range slices.Sorted(slices.Values(s.keys)) {
-		records = append(records, store.Record{Key: key})
-	}
-	return records, s.listError
-}
-
-func (s *certificateStorageStub) Get(ctx context.Context, key string) (store.Record, error) {
-	require.False(s.t, strings.HasSuffix(key, ".key"), "private keys must never be loaded")
-	s.loads = append(s.loads, key)
-	if s.onLoad != nil {
-		s.onLoad(key)
-	}
-	if err := s.loadErrors[key]; err != nil {
-		return store.Record{}, err
-	}
-	value, ok := s.values[key]
-	if !ok {
-		return store.Record{}, store.ErrKeyNotFound
-	}
-	return store.Record{Key: key, Value: value}, nil
+	path := filepath.Join(s.dir, key)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	require.NoError(t, os.WriteFile(path, bundle, 0600))
+	base := strings.TrimSuffix(path, ".crt")
+	require.NoError(t, os.WriteFile(base+".json", meta, 0600))
+	require.NoError(t, os.WriteFile(base+".key", []byte("private"), 0600))
 }
 
 func certificateFixture(t *testing.T, template *x509.Certificate) ([]byte, *x509.Certificate, *x509.Certificate) {

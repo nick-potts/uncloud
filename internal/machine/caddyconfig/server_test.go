@@ -25,7 +25,7 @@ func TestServer_GetConfig(t *testing.T) {
 
 		service := NewService(dir)
 		service.setReconciliationResult(errors.New("module not registered: caddy.storage.uncloud"))
-		config, err := NewServer(service).GetConfig(context.Background(), &emptypb.Empty{})
+		config, err := NewServer(service, nil).GetConfig(context.Background(), &emptypb.Empty{})
 
 		require.NoError(t, err)
 		assert.Equal(t, caddyfile, config.GetCaddyfile())
@@ -33,7 +33,7 @@ func TestServer_GetConfig(t *testing.T) {
 		assert.Equal(t, "module not registered: caddy.storage.uncloud", config.GetLastReconciliationError())
 
 		service.setReconciliationResult(nil)
-		config, err = NewServer(service).GetConfig(context.Background(), &emptypb.Empty{})
+		config, err = NewServer(service, nil).GetConfig(context.Background(), &emptypb.Empty{})
 		require.NoError(t, err)
 		assert.Empty(t, config.GetLastReconciliationError())
 	})
@@ -42,7 +42,7 @@ func TestServer_GetConfig(t *testing.T) {
 		service := NewService(t.TempDir())
 		service.setReconciliationResult(errors.New("module not registered: caddy.storage.uncloud"))
 
-		config, err := NewServer(service).GetConfig(context.Background(), &emptypb.Empty{})
+		config, err := NewServer(service, nil).GetConfig(context.Background(), &emptypb.Empty{})
 
 		assert.Nil(t, config)
 		assert.Equal(t, codes.NotFound, status.Code(err))
@@ -53,7 +53,7 @@ func TestServer_GetConfig(t *testing.T) {
 	t.Run("returns NotFound without reconciliation error when Caddyfile is absent", func(t *testing.T) {
 		service := NewService(t.TempDir())
 
-		config, err := NewServer(service).GetConfig(context.Background(), &emptypb.Empty{})
+		config, err := NewServer(service, nil).GetConfig(context.Background(), &emptypb.Empty{})
 
 		assert.Nil(t, config)
 		assert.Equal(t, codes.NotFound, status.Code(err))
