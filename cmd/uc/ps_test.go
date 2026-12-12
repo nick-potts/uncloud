@@ -1,27 +1,14 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/psviderski/uncloud/api/pb"
-	"github.com/psviderski/uncloud/internal/machine/docker"
-	"github.com/psviderski/uncloud/pkg/client"
+	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 )
-
-type mockDockerClient struct {
-	pb.DockerClient
-	listResp *pb.ListServiceContainersResponse
-	listErr  error
-}
-
-func (m *mockDockerClient) ListServiceContainers(ctx context.Context, in *pb.ListServiceContainersRequest, opts ...grpc.CallOption) (*pb.ListServiceContainersResponse, error) {
-	return m.listResp, m.listErr
-}
 
 func TestCollectContainers(t *testing.T) {
 	containerData1 := map[string]interface{}{
@@ -58,40 +45,14 @@ func TestCollectContainers(t *testing.T) {
 	}
 	containerJSON2, _ := json.Marshal(containerData2)
 
-	serviceSpecJSON, _ := json.Marshal(map[string]any{})
-
-	mockDocker := &mockDockerClient{
-		listResp: &pb.ListServiceContainersResponse{
-			Messages: []*pb.MachineServiceContainers{
-				{
-					Metadata: &pb.Metadata{MachineAddr: "10.0.0.1", MachineName: "machine-1"},
-					Containers: []*pb.ServiceContainer{
-						{
-							Container:   containerJSON1,
-							ServiceSpec: serviceSpecJSON,
-						},
-					},
-				},
-				{
-					Metadata: &pb.Metadata{MachineAddr: "10.0.0.2", MachineName: "machine-2"},
-					Containers: []*pb.ServiceContainer{
-						{
-							Container:   containerJSON2,
-							ServiceSpec: serviceSpecJSON,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	cli := &client.Client{
-		Docker: &docker.Client{GRPCClient: mockDocker},
-	}
-
-	containers, err := collectContainers(context.Background(), cli)
+	var a, b api.ServiceContainer
+	require.NoError(t, json.Unmarshal(containerJSON1, &a))
+	require.NoError(t, json.Unmarshal(containerJSON2, &b))
+	containers, err := containerRows([]api.Result[[]api.ServiceContainer]{
+		{Machine: &pb.MachineInfo{Name: "machine-1"}, Value: []api.ServiceContainer{a}},
+		{Machine: &pb.MachineInfo{Name: "machine-2"}, Value: []api.ServiceContainer{b}},
+	})
 	require.NoError(t, err)
-
 	assert.Len(t, containers, 2)
 	for _, c := range containers {
 		if c.id == "container1" {

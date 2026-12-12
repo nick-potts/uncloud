@@ -8,6 +8,7 @@ import (
 
 // RuntimeTemplateContext contains the data available to runtime templates in a service spec.
 type RuntimeTemplateContext struct {
+	DataDir   string // The local daemon state directory on the selected machine.
 	Container RuntimeTemplateContainerContext
 }
 

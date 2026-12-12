@@ -18,13 +18,12 @@ const (
 
 // System service names whose logs can be streamed via client.MachineLogs.
 const (
-	SystemServiceCorrosion = "corrosion"
-	SystemServiceDocker    = "docker"
-	SystemServiceUncloud   = "uncloud"
+	SystemServiceDocker  = "docker"
+	SystemServiceUncloud = "uncloud"
 )
 
 // SystemServices lists all system services that support log streaming.
-var SystemServices = []string{SystemServiceCorrosion, SystemServiceDocker, SystemServiceUncloud}
+var SystemServices = []string{SystemServiceDocker, SystemServiceUncloud}
 
 type LogStreamType int
 

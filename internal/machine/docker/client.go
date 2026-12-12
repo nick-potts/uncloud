@@ -3,20 +3,14 @@ package docker
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 
-	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/volume"
-	"github.com/docker/docker/errdefs"
+
 	"github.com/docker/docker/pkg/jsonmessage"
-	regtypes "github.com/google/go-containerregistry/pkg/v1/types"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/psviderski/uncloud/api/pb"
-	"github.com/psviderski/uncloud/internal/docker"
 	"github.com/psviderski/uncloud/pkg/api"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -27,87 +21,19 @@ import (
 // TODO: it doesn't seem there is much value in having this intermediate Docker client.
 // Consider merging it into the main pkg/client.
 type Client struct {
-	conn       *grpc.ClientConn
 	GRPCClient pb.DockerClient
 }
 
 // NewClient creates a new Docker gRPC client with the provided gRPC connection.
-func NewClient(conn *grpc.ClientConn) *Client {
-	return &Client{
-		conn:       conn,
-		GRPCClient: pb.NewDockerClient(conn),
-	}
+func NewClient(conn grpc.ClientConnInterface) *Client {
+	return &Client{GRPCClient: pb.NewDockerClient(conn)}
 }
 
-// Close closes the gRPC connection.
-func (c *Client) Close() error {
-	return c.conn.Close()
-}
-
-// CreateContainer creates a new container based on the given configuration.
-func (c *Client) CreateContainer(
-	ctx context.Context,
-	config *container.Config,
-	hostConfig *container.HostConfig,
-	networkingConfig *network.NetworkingConfig,
-	platform *ocispec.Platform,
-	name string,
-) (container.CreateResponse, error) {
-	var resp container.CreateResponse
-	// Serialize configs to JSON.
-	configBytes, err := json.Marshal(config)
-	if err != nil {
-		return resp, fmt.Errorf("marshal container config: %w", err)
+func dockerError(err error) error {
+	if status.Code(err) == codes.NotFound {
+		return fmt.Errorf("%w: %w", api.ErrNotFound, err)
 	}
-	hostConfigBytes, err := json.Marshal(hostConfig)
-	if err != nil {
-		return resp, fmt.Errorf("marshal host config: %w", err)
-	}
-	networkingConfigBytes, err := json.Marshal(networkingConfig)
-	if err != nil {
-		return resp, fmt.Errorf("marshal networking config: %w", err)
-	}
-	platformBytes, err := json.Marshal(platform)
-	if err != nil {
-		return resp, fmt.Errorf("marshal platform: %w", err)
-	}
-
-	grpcResp, err := c.GRPCClient.CreateContainer(ctx, &pb.CreateContainerRequest{
-		Config:        configBytes,
-		HostConfig:    hostConfigBytes,
-		NetworkConfig: networkingConfigBytes,
-		Platform:      platformBytes,
-		Name:          name,
-	})
-	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return resp, errdefs.NotFound(err)
-		}
-		return resp, err
-	}
-
-	if err = json.Unmarshal(grpcResp.Response, &resp); err != nil {
-		return resp, fmt.Errorf("unmarshal gRPC response: %w", err)
-	}
-	return resp, nil
-}
-
-// InspectContainer returns the container information for the given container ID.
-func (c *Client) InspectContainer(ctx context.Context, id string) (container.InspectResponse, error) {
-	var resp container.InspectResponse
-
-	grpcResp, err := c.GRPCClient.InspectContainer(ctx, &pb.InspectContainerRequest{Id: id})
-	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return resp, errdefs.NotFound(err)
-		}
-		return resp, err
-	}
-
-	if err = json.Unmarshal(grpcResp.Response, &resp); err != nil {
-		return resp, fmt.Errorf("unmarshal gRPC response: %w", err)
-	}
-	return resp, nil
+	return err
 }
 
 // StartContainer starts a container with the given ID and options.
@@ -121,12 +47,7 @@ func (c *Client) StartContainer(ctx context.Context, id string, opts container.S
 		Id:      id,
 		Options: optsBytes,
 	})
-	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return errdefs.NotFound(err)
-		}
-	}
-	return err
+	return dockerError(err)
 }
 
 // StopContainer stops a container with the given ID and options.
@@ -140,62 +61,7 @@ func (c *Client) StopContainer(ctx context.Context, id string, opts container.St
 		Id:      id,
 		Options: optsBytes,
 	})
-	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return errdefs.NotFound(err)
-		}
-	}
-	return err
-}
-
-type MachineContainers struct {
-	Metadata   *pb.Metadata
-	Containers []container.InspectResponse
-}
-
-func (c *Client) ListContainers(ctx context.Context, opts container.ListOptions) ([]MachineContainers, error) {
-	optsBytes, err := json.Marshal(opts)
-	if err != nil {
-		return nil, fmt.Errorf("marshal options: %w", err)
-	}
-
-	resp, err := c.GRPCClient.ListContainers(ctx, &pb.ListContainersRequest{Options: optsBytes})
-	if err != nil {
-		return nil, err
-	}
-
-	machineContainers := make([]MachineContainers, len(resp.Messages))
-	for i, msg := range resp.Messages {
-		machineContainers[i].Metadata = msg.Metadata
-		if msg.Metadata.Err() != nil {
-			continue
-		}
-
-		if err = json.Unmarshal(msg.Containers, &machineContainers[i].Containers); err != nil {
-			return nil, fmt.Errorf("unmarshal containers: %w", err)
-		}
-	}
-
-	return machineContainers, nil
-}
-
-// RemoveContainer stops (kills after grace period) and removes a container with the given ID.
-func (c *Client) RemoveContainer(ctx context.Context, id string, opts container.RemoveOptions) error {
-	optsBytes, err := json.Marshal(opts)
-	if err != nil {
-		return fmt.Errorf("marshal options: %w", err)
-	}
-
-	_, err = c.GRPCClient.RemoveContainer(ctx, &pb.RemoveContainerRequest{
-		Id:      id,
-		Options: optsBytes,
-	})
-	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return errdefs.NotFound(err)
-		}
-	}
-	return err
+	return dockerError(err)
 }
 
 // PullOptions defines the options for pulling an image from a remote registry.
@@ -207,150 +73,36 @@ type PullOptions struct {
 	Platform     string
 }
 
-func (c *Client) PullImage(ctx context.Context, image string, opts PullOptions) (<-chan docker.PullPushImageMessage, error) {
+func (c *Client) PullImage(ctx context.Context, image string, opts PullOptions, progress func(jsonmessage.JSONMessage)) error {
 	optsBytes, err := json.Marshal(opts)
 	if err != nil {
-		return nil, fmt.Errorf("marshal options: %w", err)
+		return fmt.Errorf("marshal options: %w", err)
 	}
 
+	// Stop the RPC if Docker reports an error before the stream ends.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stream, err := c.GRPCClient.PullImage(ctx, &pb.PullImageRequest{Image: image, Options: optsBytes})
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	ch := make(chan docker.PullPushImageMessage)
-
-	go func() {
-		defer close(ch)
-
-		for {
-			msg, err := stream.Recv()
-			if err == io.EOF {
-				return
-			}
-			if err != nil {
-				ch <- docker.PullPushImageMessage{Err: err}
-				return
-			}
-
-			var jm jsonmessage.JSONMessage
-			if err = json.Unmarshal(msg.Message, &jm); err != nil {
-				ch <- docker.PullPushImageMessage{Err: fmt.Errorf("unmarshal JSON message: %w", err)}
-				return
-			}
-			ch <- docker.PullPushImageMessage{Message: jm}
+	for {
+		msg, err := stream.Recv()
+		if err == io.EOF {
+			return nil
 		}
-	}()
-
-	return ch, nil
-}
-
-// InspectImage returns the image information for the given image ID. The request may be sent to multiple machines.
-func (c *Client) InspectImage(ctx context.Context, id string) ([]api.MachineImage, error) {
-	resp, err := c.GRPCClient.InspectImage(ctx, &pb.InspectImageRequest{Id: id})
-	if err != nil {
-		// If the request was sent to only one machine, err is an actual error from the machine.
-		if status.Convert(err).Code() == codes.NotFound {
-			return nil, errdefs.NotFound(err)
-		}
-		return nil, err
-	}
-
-	notFoundCount := 0
-	for _, msg := range resp.Messages {
-		if status.Code(msg.Metadata.Err()) == codes.NotFound {
-			notFoundCount++
-		}
-	}
-	if len(resp.Messages) == notFoundCount {
-		return nil, errdefs.NotFound(fmt.Errorf("image not found: %s", id))
-	}
-
-	images := make([]api.MachineImage, len(resp.Messages))
-	for i, msg := range resp.Messages {
-		images[i].Metadata = msg.Metadata
-		if msg.Metadata.Err() != nil {
-			continue
-		}
-
-		if err = json.Unmarshal(msg.Image, &images[i].Image); err != nil {
-			return nil, fmt.Errorf("unmarshal image: %w", err)
-		}
-	}
-
-	return images, nil
-}
-
-// InspectRemoteImage returns the image metadata for an image in a remote registry using the machine's Docker auth
-// credentials if necessary. If the response from a machine doesn't contain an error, the api.RemoteImage will either
-// contain an IndexManifest or an ImageManifest.
-func (c *Client) InspectRemoteImage(ctx context.Context, id string) ([]api.MachineRemoteImage, error) {
-	resp, err := c.GRPCClient.InspectRemoteImage(ctx, &pb.InspectRemoteImageRequest{Id: id})
-	if err != nil {
-		return nil, err
-	}
-
-	images := make([]api.MachineRemoteImage, 0, len(resp.Messages))
-	var parseErr error
-	for _, msg := range resp.Messages {
-		mri, err := parseRemoteImageMessage(msg)
 		if err != nil {
-			parseErr = errors.Join(parseErr, err)
-			continue
+			return err
 		}
-		images = append(images, mri)
-	}
-
-	return images, parseErr
-}
-
-type manifestMediaType struct {
-	MediaType regtypes.MediaType `json:"mediaType"`
-}
-
-func parseRemoteImageMessage(msg *pb.RemoteImage) (api.MachineRemoteImage, error) {
-	mri := api.MachineRemoteImage{
-		Metadata: msg.Metadata,
-	}
-	if msg.Metadata.Err() != nil {
-		return mri, nil
-	}
-
-	ref, err := reference.ParseNormalizedNamed(msg.Reference)
-	if err != nil {
-		// The reference is the string representation of a valid canonical reference from the server which
-		// is expected to be parseable.
-		return mri, fmt.Errorf("parse reference: %w", err)
-	}
-	if canonicalRef, ok := ref.(reference.Canonical); ok {
-		mri.Image.Reference = canonicalRef
-	} else {
-		return mri, fmt.Errorf("unexpected non-canonical image reference: %s", msg.Reference)
-	}
-
-	manifest := manifestMediaType{}
-	if err = json.Unmarshal(msg.Manifest, &manifest); err != nil {
-		return mri, fmt.Errorf("unmarshal manifest: %w", err)
-	}
-
-	switch {
-	case manifest.MediaType.IsIndex():
-		index := &ocispec.Index{}
-		if err = json.Unmarshal(msg.Manifest, index); err != nil {
-			return mri, fmt.Errorf("unmarshal index manifest: %w", err)
+		var jm jsonmessage.JSONMessage
+		if err := json.Unmarshal(msg.Message, &jm); err != nil {
+			return fmt.Errorf("unmarshal JSON message: %w", err)
 		}
-		mri.Image.IndexManifest = index
-	case manifest.MediaType.IsImage():
-		image := &ocispec.Manifest{}
-		if err = json.Unmarshal(msg.Manifest, image); err != nil {
-			return mri, fmt.Errorf("unmarshal image manifest: %w", err)
+		if jm.Error != nil {
+			return jm.Error
 		}
-		mri.Image.ImageManifest = image
-	default:
-		return mri, fmt.Errorf("unexpected manifest media type: %s", manifest.MediaType)
+		progress(jm)
 	}
-
-	return mri, nil
 }
 
 // CreateVolume creates a new volume with the given options.
@@ -374,35 +126,18 @@ func (c *Client) CreateVolume(ctx context.Context, opts volume.CreateOptions) (v
 	return vol, nil
 }
 
-type MachineVolumes struct {
-	Metadata *pb.Metadata
-	Response volume.ListResponse
-}
-
-func (c *Client) ListVolumes(ctx context.Context, opts volume.ListOptions) ([]MachineVolumes, error) {
-	optsBytes, err := json.Marshal(opts)
+func (c *Client) ListVolumes(ctx context.Context, opts volume.ListOptions) (volume.ListResponse, error) {
+	var result volume.ListResponse
+	data, err := json.Marshal(opts)
 	if err != nil {
-		return nil, fmt.Errorf("marshal options: %w", err)
+		return result, err
 	}
-
-	resp, err := c.GRPCClient.ListVolumes(ctx, &pb.ListVolumesRequest{Options: optsBytes})
+	resp, err := c.GRPCClient.ListVolumes(ctx, &pb.ListVolumesRequest{Options: data})
 	if err != nil {
-		return nil, err
+		return result, err
 	}
-
-	machineVolumes := make([]MachineVolumes, len(resp.Messages))
-	for i, msg := range resp.Messages {
-		machineVolumes[i].Metadata = msg.Metadata
-		if msg.Metadata.Err() != nil {
-			continue
-		}
-
-		if err = json.Unmarshal(msg.Response, &machineVolumes[i].Response); err != nil {
-			return nil, fmt.Errorf("unmarshal response: %w", err)
-		}
-	}
-
-	return machineVolumes, nil
+	err = json.Unmarshal(resp.Response, &result)
+	return result, err
 }
 
 // RemoveVolume removes a volume with the given ID.
@@ -411,96 +146,42 @@ func (c *Client) RemoveVolume(ctx context.Context, id string, force bool) error 
 		Id:    id,
 		Force: force,
 	})
-	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return errdefs.NotFound(err)
-		}
-	}
-
-	return err
+	return dockerError(err)
 }
 
-// InspectServiceContainer returns the container information and service specification that was used to create the
-// container with the given ID.
 func (c *Client) InspectServiceContainer(ctx context.Context, id string) (api.ServiceContainer, error) {
-	var resp api.ServiceContainer
-
-	grpcResp, err := c.GRPCClient.InspectServiceContainer(ctx, &pb.InspectContainerRequest{Id: id})
+	var ctr api.ServiceContainer
+	reply, err := c.GRPCClient.InspectServiceContainer(ctx, &pb.InspectContainerRequest{Id: id})
 	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return resp, errdefs.NotFound(err)
-		}
-		return resp, err
+		return ctr, dockerError(err)
 	}
-
-	if err = json.Unmarshal(grpcResp.Container, &resp.Container); err != nil {
-		return resp, fmt.Errorf("unmarshal container: %w", err)
+	if err := json.Unmarshal(reply.Value, &ctr); err != nil || !complete(&ctr) {
+		return ctr, status.Error(codes.DataLoss, "incomplete owner inspection")
 	}
-	if err = json.Unmarshal(grpcResp.ServiceSpec, &resp.ServiceSpec); err != nil {
-		return resp, fmt.Errorf("unmarshal service spec: %w", err)
-	}
-
-	return resp, nil
+	return ctr, nil
 }
 
-type MachineServiceContainers struct {
-	Metadata   *pb.Metadata
-	Containers []api.ServiceContainer
-	// HookContainers are one-shot containers for deployment hooks (e.g. pre-deploy).
-	HookContainers []api.ServiceContainer
-}
-
-// ListServiceContainers returns all containers on requested machines that belong to the service with the given
-// name or ID. If serviceNameOrID is empty, all service containers are returned.
-// Set opts.All to true to include hook containers.
-func (c *Client) ListServiceContainers(
-	ctx context.Context, serviceNameOrID string, opts container.ListOptions,
-) ([]MachineServiceContainers, error) {
-	optsBytes, err := json.Marshal(opts)
-	if err != nil {
-		return nil, fmt.Errorf("marshal options: %w", err)
-	}
-
-	resp, err := c.GRPCClient.ListServiceContainers(ctx, &pb.ListServiceContainersRequest{
-		ServiceId: serviceNameOrID,
-		Options:   optsBytes,
-	})
+func (c *Client) ListServiceContainers(ctx context.Context, names ...string) ([]api.ServiceContainer, error) {
+	reply, err := c.GRPCClient.ListServiceContainers(ctx, &pb.ListServiceContainersRequest{ServiceNames: names})
 	if err != nil {
 		return nil, err
 	}
-
-	machineContainers := make([]MachineServiceContainers, len(resp.Messages))
-	for i, msg := range resp.Messages {
-		machineContainers[i].Metadata = msg.Metadata
-		if msg.Metadata.Err() != nil {
-			continue
-		}
-
-		machineContainers[i].Containers, err = serviceContainersFromProto(msg.Containers)
-		if err != nil {
-			return nil, err
-		}
-		machineContainers[i].HookContainers, err = serviceContainersFromProto(msg.HookContainers)
-		if err != nil {
-			return nil, err
-		}
+	// Only an explicit empty array proves the owner has no matching services.
+	var containers []api.ServiceContainer
+	if err := json.Unmarshal(reply.Value, &containers); err != nil || containers == nil {
+		return nil, status.Error(codes.DataLoss, "missing owner inventory")
 	}
-
-	return machineContainers, nil
-}
-
-// serviceContainersFromProto converts a slice of protobuf service containers to api.ServiceContainer.
-func serviceContainersFromProto(pbContainers []*pb.ServiceContainer) ([]api.ServiceContainer, error) {
-	containers := make([]api.ServiceContainer, len(pbContainers))
-	for i, sc := range pbContainers {
-		if err := json.Unmarshal(sc.Container, &containers[i].Container); err != nil {
-			return nil, fmt.Errorf("unmarshal container: %w", err)
-		}
-		if err := json.Unmarshal(sc.ServiceSpec, &containers[i].ServiceSpec); err != nil {
-			return nil, fmt.Errorf("unmarshal service spec: %w", err)
+	for i := range containers {
+		if !complete(&containers[i]) {
+			return nil, status.Error(codes.DataLoss, "incomplete owner inspection")
 		}
 	}
 	return containers, nil
+}
+
+func complete(ctr *api.ServiceContainer) bool {
+	return ctr.ContainerJSONBase != nil && ctr.ID != "" && ctr.State != nil && ctr.Config != nil &&
+		ctr.ServiceID() != "" && ctr.ServiceSpec.Name != ""
 }
 
 // RemoveServiceContainer stops (kills after grace period) and removes a service container with the given ID.
@@ -515,10 +196,5 @@ func (c *Client) RemoveServiceContainer(ctx context.Context, id string, opts con
 		Id:      id,
 		Options: optsBytes,
 	})
-	if err != nil {
-		if status.Convert(err).Code() == codes.NotFound {
-			return errdefs.NotFound(err)
-		}
-	}
-	return err
+	return dockerError(err)
 }

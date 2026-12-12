@@ -2,6 +2,7 @@ package docker
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,8 +20,8 @@ import (
 	"strings"
 	"time"
 
+	content "github.com/containerd/containerd/api/services/content/v1"
 	"github.com/containerd/errdefs"
-	"github.com/distribution/reference"
 	dockercommand "github.com/docker/cli/cli/command"
 	dockerconfig "github.com/docker/cli/cli/config"
 	"github.com/docker/docker/api/types"
@@ -31,13 +32,10 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 	"github.com/docker/go-units"
-	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/jmoiron/sqlx"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/psviderski/uncloud/api/pb"
@@ -46,9 +44,12 @@ import (
 	"github.com/psviderski/uncloud/pkg/api"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 var fullDockerIDRegex = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -58,7 +59,6 @@ type Server struct {
 	pb.UnimplementedDockerServer
 	client  client.APIClient
 	service *Service
-	db      *sqlx.DB
 	// internalDNSIP is a function that returns the IP address of the internal DNS server. It may return an empty
 	// address if the address is unknown (e.g. when the machine is not initialised yet).
 	internalDNSIP func() netip.Addr
@@ -80,11 +80,10 @@ type ServerOptions struct {
 }
 
 // NewServer creates a new Docker gRPC server with the provided Docker service.
-func NewServer(service *Service, db *sqlx.DB, internalDNSIP func() netip.Addr, machineID func() string, opts ServerOptions) *Server {
+func NewServer(service *Service, internalDNSIP func() netip.Addr, machineID func() string, opts ServerOptions) *Server {
 	s := &Server{
 		client:        service.Client,
 		service:       service,
-		db:            db,
 		internalDNSIP: internalDNSIP,
 		machineID:     machineID,
 	}
@@ -95,59 +94,23 @@ func NewServer(service *Service, db *sqlx.DB, internalDNSIP func() netip.Addr, m
 	return s
 }
 
-// CreateContainer creates a new container based on the given configuration.
-func (s *Server) CreateContainer(ctx context.Context, req *pb.CreateContainerRequest) (*pb.CreateContainerResponse, error) {
-	var config container.Config
-	var hostConfig container.HostConfig
-	var networkConfig network.NetworkingConfig
-	var platform ocispec.Platform
-
-	// Unmarshal configurations from the request.
-	if err := json.Unmarshal(req.Config, &config); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "unmarshal container config: %v", err)
+// List callers initialize Filters before decoding because Docker's Args.UnmarshalJSON
+// uses a value receiver and can only populate an existing map.
+func decodeOptions(data []byte, opts any) error {
+	if len(data) == 0 {
+		return nil
 	}
-	if err := json.Unmarshal(req.HostConfig, &hostConfig); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "unmarshal host config: %v", err)
+	if err := json.Unmarshal(data, opts); err != nil {
+		return status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
 	}
-	if err := json.Unmarshal(req.NetworkConfig, &networkConfig); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "unmarshal network config: %v", err)
-	}
-	if err := json.Unmarshal(req.Platform, &platform); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "unmarshal platform: %v", err)
-	}
-
-	resp, err := s.client.ContainerCreate(ctx, &config, &hostConfig, &networkConfig, &platform, req.Name)
-	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	respBytes, err := json.Marshal(resp)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal response: %v", err)
-	}
-
-	return &pb.CreateContainerResponse{Response: respBytes}, nil
+	return nil
 }
 
-// InspectContainer returns the container information for the given container ID.
-func (s *Server) InspectContainer(ctx context.Context, req *pb.InspectContainerRequest) (*pb.InspectContainerResponse, error) {
-	resp, err := s.client.ContainerInspect(ctx, req.Id)
-	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+func dockerStatus(err error) error {
+	if errdefs.IsNotFound(err) {
+		return status.Error(codes.NotFound, err.Error())
 	}
-
-	respBytes, err := json.Marshal(resp)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal response: %v", err)
-	}
-
-	return &pb.InspectContainerResponse{Response: respBytes}, nil
+	return status.Error(codes.Internal, err.Error())
 }
 
 // StartContainer starts a container with the given ID and options.
@@ -162,17 +125,12 @@ func (s *Server) StartContainer(ctx context.Context, req *pb.StartContainerReque
 	}
 
 	var opts container.StartOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
+	if err := decodeOptions(req.Options, &opts); err != nil {
+		return nil, err
 	}
 
 	if err := s.client.ContainerStart(ctx, req.Id, opts); err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, dockerStatus(err)
 	}
 
 	return &emptypb.Empty{}, nil
@@ -181,89 +139,12 @@ func (s *Server) StartContainer(ctx context.Context, req *pb.StartContainerReque
 // StopContainer stops a container with the given ID and options.
 func (s *Server) StopContainer(ctx context.Context, req *pb.StopContainerRequest) (*emptypb.Empty, error) {
 	var opts container.StopOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
+	if err := decodeOptions(req.Options, &opts); err != nil {
+		return nil, err
 	}
 
 	if err := s.client.ContainerStop(ctx, req.Id, opts); err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	return &emptypb.Empty{}, nil
-}
-
-func (s *Server) ListContainers(ctx context.Context, req *pb.ListContainersRequest) (*pb.ListContainersResponse, error) {
-	var opts container.ListOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
-
-		// Handle filters separately because they implement custom JSON unmarshalling.
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(req.Options, &raw); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options to raw map: %v", err)
-		}
-
-		if filtersBytes, ok := raw["Filters"]; ok {
-			args, err := filters.FromJSON(string(filtersBytes))
-			if err != nil {
-				return nil, status.Errorf(codes.InvalidArgument, "unmarshal filters: %v", err)
-			}
-			opts.Filters = args
-		}
-	}
-
-	containerSummaries, err := s.client.ContainerList(ctx, opts)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	containers := make([]container.InspectResponse, 0, len(containerSummaries))
-	for _, cs := range containerSummaries {
-		c, err := s.client.ContainerInspect(ctx, cs.ID)
-		if err != nil {
-			if errdefs.IsNotFound(err) {
-				// The listed container may have been removed while we were inspecting other containers.
-				continue
-			}
-			return nil, status.Errorf(codes.Internal, "inspect container %s: %v", cs.ID, err)
-		}
-		containers = append(containers, c)
-	}
-
-	containersBytes, err := json.Marshal(containers)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal containers: %v", err)
-	}
-
-	return &pb.ListContainersResponse{
-		Messages: []*pb.MachineContainers{
-			{
-				Containers: containersBytes,
-			},
-		},
-	}, nil
-}
-
-// RemoveContainer stops (kills after grace period) and removes a container with the given ID.
-func (s *Server) RemoveContainer(ctx context.Context, req *pb.RemoveContainerRequest) (*emptypb.Empty, error) {
-	var opts container.RemoveOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
-	}
-
-	if err := s.client.ContainerRemove(ctx, req.Id, opts); err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, dockerStatus(err)
 	}
 
 	return &emptypb.Empty{}, nil
@@ -273,10 +154,8 @@ func (s *Server) PullImage(req *pb.PullImageRequest, stream grpc.ServerStreaming
 	ctx := stream.Context()
 
 	var opts image.PullOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
+	if err := decodeOptions(req.Options, &opts); err != nil {
+		return err
 	}
 
 	if opts.RegistryAuth == "" {
@@ -294,59 +173,21 @@ func (s *Server) PullImage(req *pb.PullImageRequest, stream grpc.ServerStreaming
 	defer respBody.Close()
 
 	decoder := json.NewDecoder(respBody)
-	errCh := make(chan error, 1)
-
-	go func() {
-		var raw json.RawMessage
-		for {
-			if err = decoder.Decode(&raw); err != nil {
-				if errors.Is(err, io.EOF) {
-					errCh <- nil
-					return
-				}
-				errCh <- status.Errorf(codes.Internal, "decode image pull message: %v", err)
-				return
-			}
-
-			if err = stream.Send(&pb.JSONMessage{Message: raw}); err != nil {
-				errCh <- status.Errorf(codes.Internal, "send image pull message to stream: %v", err)
-				return
-			}
-		}
-	}()
-
 	for {
-		select {
-		case err = <-errCh:
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			if ctx.Err() != nil {
+				return status.FromContextError(ctx.Err()).Err()
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return status.Errorf(codes.Internal, "decode image pull message: %v", err)
+		}
+		if err := stream.Send(&pb.JSONMessage{Message: raw}); err != nil {
 			return err
-		case <-ctx.Done():
-			return status.Error(codes.Canceled, ctx.Err().Error())
 		}
 	}
-}
-
-// InspectImage returns the image information for the given image ID.
-func (s *Server) InspectImage(ctx context.Context, req *pb.InspectImageRequest) (*pb.InspectImageResponse, error) {
-	resp, err := s.client.ImageInspect(ctx, req.Id)
-	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	respBytes, err := json.Marshal(resp)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal response: %v", err)
-	}
-
-	return &pb.InspectImageResponse{
-		Messages: []*pb.Image{
-			{
-				Image: respBytes,
-			},
-		},
-	}, nil
 }
 
 // RemoveImage removes an image while protecting names used by containers, even when force is requested.
@@ -376,75 +217,20 @@ func (s *Server) RemoveImage(ctx context.Context, req *pb.RemoveImageRequest) (*
 		}
 	}
 
-	result := &pb.MachineImageRemoval{}
+	result := &pb.RemoveImageResponse{}
 	for _, removal := range removals {
 		result.Results = append(result.Results, &pb.ImageRemoval{Deleted: removal.Deleted, Untagged: removal.Untagged})
 	}
 
-	return &pb.RemoveImageResponse{Messages: []*pb.MachineImageRemoval{result}}, nil
-}
-
-// InspectRemoteImage returns the image metadata for an image in a remote registry using the machine's Docker auth
-// credentials if necessary.
-func (s *Server) InspectRemoteImage(
-	_ context.Context, req *pb.InspectRemoteImageRequest,
-) (*pb.InspectRemoteImageResponse, error) {
-	ref, err := name.ParseReference(req.Id)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "parse image: %v", err)
-	}
-
-	desc, err := remote.Get(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain))
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "fetch image manifest: %v", err)
-	}
-
-	namedRef, err := reference.ParseNormalizedNamed(ref.String())
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "parse image: %v", err)
-	}
-
-	var canonicalRef reference.Canonical
-	if _, ok := namedRef.(reference.Canonical); ok {
-		canonicalRef = namedRef.(reference.Canonical)
-	} else {
-		if canonicalRef, err = reference.WithDigest(namedRef, digest.Digest(desc.Digest.String())); err != nil {
-			return nil, status.Errorf(codes.Internal, "add digest to image: %v", err)
-		}
-	}
-
-	return &pb.InspectRemoteImageResponse{
-		Messages: []*pb.RemoteImage{
-			{
-				Reference: reference.FamiliarString(canonicalRef),
-				Manifest:  desc.Manifest,
-			},
-		},
-	}, nil
+	return result, nil
 }
 
 // ListImages returns a list of all images matching the filter and indicates whether Docker is using the containerd
 // image store.
 func (s *Server) ListImages(ctx context.Context, req *pb.ListImagesRequest) (*pb.ListImagesResponse, error) {
-	var opts image.ListOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
-
-		// Handle filters separately because they implement custom JSON unmarshalling.
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(req.Options, &raw); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options to raw map: %v", err)
-		}
-
-		if filtersBytes, ok := raw["Filters"]; ok {
-			args, err := filters.FromJSON(string(filtersBytes))
-			if err != nil {
-				return nil, status.Errorf(codes.InvalidArgument, "unmarshal filters: %v", err)
-			}
-			opts.Filters = args
-		}
+	opts := image.ListOptions{Filters: filters.NewArgs()}
+	if err := decodeOptions(req.Options, &opts); err != nil {
+		return nil, err
 	}
 
 	images, err := s.service.ListImages(ctx, opts)
@@ -452,7 +238,7 @@ func (s *Server) ListImages(ctx context.Context, req *pb.ListImagesRequest) (*pb
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	machineImages := pb.MachineImages{
+	machineImages := pb.ListImagesResponse{
 		ContainerdStore: images.ContainerdStore,
 	}
 	if len(images.Images) > 0 {
@@ -461,9 +247,7 @@ func (s *Server) ListImages(ctx context.Context, req *pb.ListImagesRequest) (*pb
 		}
 	}
 
-	return &pb.ListImagesResponse{
-		Messages: []*pb.MachineImages{&machineImages},
-	}, nil
+	return &machineImages, nil
 }
 
 // CreateVolume creates a new volume with the given options.
@@ -494,25 +278,9 @@ func (s *Server) CreateVolume(ctx context.Context, req *pb.CreateVolumeRequest) 
 
 // ListVolumes returns a list of all volumes matching the filter.
 func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*pb.ListVolumesResponse, error) {
-	var opts volume.ListOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
-
-		// Handle filters separately because they implement custom JSON unmarshalling.
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(req.Options, &raw); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options to raw map: %v", err)
-		}
-
-		if filtersBytes, ok := raw["Filters"]; ok {
-			args, err := filters.FromJSON(string(filtersBytes))
-			if err != nil {
-				return nil, status.Errorf(codes.InvalidArgument, "unmarshal filters: %v", err)
-			}
-			opts.Filters = args
-		}
+	opts := volume.ListOptions{Filters: filters.NewArgs()}
+	if err := decodeOptions(req.Options, &opts); err != nil {
+		return nil, err
 	}
 
 	resp, err := s.client.VolumeList(ctx, opts)
@@ -525,29 +293,19 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 		return nil, status.Errorf(codes.Internal, "marshal response: %v", err)
 	}
 
-	return &pb.ListVolumesResponse{
-		Messages: []*pb.MachineVolumes{
-			{
-				Response: respBytes,
-			},
-		},
-	}, nil
+	return &pb.ListVolumesResponse{Response: respBytes}, nil
 }
 
 // RemoveVolume removes a volume with the given ID.
 func (s *Server) RemoveVolume(ctx context.Context, req *pb.RemoveVolumeRequest) (*emptypb.Empty, error) {
 	if err := s.client.VolumeRemove(ctx, req.Id, req.Force); err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, dockerStatus(err)
 	}
 
 	return &emptypb.Empty{}, nil
 }
 
 // CreateServiceContainer creates a new container for the service with the given specifications.
-// TODO: move the main logic to the Docker service and remove db dependency from the server.
 func (s *Server) CreateServiceContainer(
 	ctx context.Context, req *pb.CreateServiceContainerRequest,
 ) (*pb.CreateContainerResponse, error) {
@@ -555,12 +313,12 @@ func (s *Server) CreateServiceContainer(
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service ID: '%s'", req.ServiceId)
 	}
 
-	var spec api.ServiceSpec
-	if err := json.Unmarshal(req.ServiceSpec, &spec); err != nil {
+	var desiredSpec api.ServiceSpec
+	if err := json.Unmarshal(req.ServiceSpec, &desiredSpec); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "unmarshal service spec: %v", err)
 	}
-	spec = spec.SetDefaults()
-	if err := spec.Validate(); err != nil {
+	desiredSpec = desiredSpec.SetDefaults()
+	if err := desiredSpec.Validate(); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid service spec: %v", err)
 	}
 
@@ -570,19 +328,19 @@ func (s *Server) CreateServiceContainer(
 		if err != nil {
 			return nil, fmt.Errorf("generate random suffix: %w", err)
 		}
-		containerName = fmt.Sprintf("%s-%s", spec.Name, suffix)
+		containerName = fmt.Sprintf("%s-%s", desiredSpec.Name, suffix)
 	}
 
-	desiredSpec := spec
-	renderedSpec, renderErr := desiredSpec.RenderRuntimeTemplates(api.RuntimeTemplateContext{
+	spec, err := desiredSpec.RenderRuntimeTemplates(api.RuntimeTemplateContext{
+		DataDir:   s.service.dataDir,
 		Container: api.RuntimeTemplateContainerContext{Name: containerName},
 	})
-	if renderErr != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "render runtime templates: %v", renderErr)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "render runtime templates: %v", err)
 	}
-	spec = renderedSpec
 
-	envVars := maps.Clone(spec.Container.Env)
+	// Rendering cloned the container maps, so runtime overrides stay out of the saved spec.
+	envVars := spec.Container.Env
 	if envVars == nil {
 		envVars = make(api.EnvVars)
 	}
@@ -595,7 +353,7 @@ func (s *Server) CreateServiceContainer(
 	}
 
 	// Apply user-defined labels first so that the system labels always take precedence.
-	labels := maps.Clone(spec.Container.Labels)
+	labels := spec.Container.Labels
 	if labels == nil {
 		labels = make(map[string]string)
 	}
@@ -606,7 +364,6 @@ func (s *Server) CreateServiceContainer(
 
 	config := &container.Config{
 		Cmd:        spec.Container.Command,
-		Env:        envVars.ToSlice(),
 		Entrypoint: spec.Container.Entrypoint,
 		Hostname:   containerName,
 		Image:      spec.Container.Image,
@@ -614,9 +371,6 @@ func (s *Server) CreateServiceContainer(
 		User:       spec.Container.User,
 		Tty:        spec.Container.Tty,
 		OpenStdin:  spec.Container.OpenStdin,
-	}
-	if spec.Mode == "" {
-		config.Labels[api.LabelServiceMode] = api.ServiceModeReplicated
 	}
 	if hc := spec.Container.Healthcheck; hc != nil {
 		if hc.Disable {
@@ -636,7 +390,6 @@ func (s *Server) CreateServiceContainer(
 	}
 
 	// TODO: do not set the ports as container labels once migrated to retrieve them from the spec in DB.
-	var err error
 	if len(spec.Ports) > 0 {
 		encodedPorts := make([]string, len(spec.Ports))
 		for i, p := range spec.Ports {
@@ -725,7 +478,6 @@ func (s *Server) CreateServiceContainer(
 
 		maps.Copy(envVars, spec.PreDeploy.Env)
 		envVars["UNCLOUD_HOOK_PRE_DEPLOY"] = "true"
-		config.Env = envVars.ToSlice()
 
 		if spec.PreDeploy.Privileged != nil {
 			hostConfig.Privileged = *spec.PreDeploy.Privileged
@@ -735,6 +487,7 @@ func (s *Server) CreateServiceContainer(
 		}
 	}
 
+	config.Env = envVars.ToSlice()
 	networkConfig := &network.NetworkingConfig{
 		EndpointsConfig: map[string]*network.EndpointSettings{
 			NetworkName: {},
@@ -743,14 +496,11 @@ func (s *Server) CreateServiceContainer(
 
 	resp, err := s.client.ContainerCreate(ctx, config, hostConfig, networkConfig, nil, containerName)
 	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, dockerStatus(err)
 	}
 
 	// Inject configs into the created container
-	if err = s.injectConfigs(ctx, resp.ID, spec.Configs, spec.Container.ConfigMounts); err != nil {
+	if err = s.injectConfigs(ctx, resp.ID, spec); err != nil {
 		// Remove the container if config injection fails
 		_ = s.client.ContainerRemove(ctx, resp.ID, container.RemoveOptions{RemoveVolumes: true})
 		return nil, status.Errorf(codes.Internal, "inject configs: %v", err)
@@ -761,35 +511,18 @@ func (s *Server) CreateServiceContainer(
 		return nil, status.Errorf(codes.Internal, "marshal response: %v", err)
 	}
 
-	// Store the container spec in the database or remove the container with its anonymous volumes if storing fails.
-	removeContainer := func() {
+	if err := s.service.saveSpec(resp.ID, desiredSpec); err != nil {
 		_ = s.client.ContainerRemove(ctx, resp.ID, container.RemoveOptions{RemoveVolumes: true})
-	}
-
-	specBytes, err := json.Marshal(desiredSpec)
-	if err != nil {
-		removeContainer()
-		return nil, status.Errorf(codes.Internal, "marshal service spec: %v", err)
-	}
-
-	if _, err = s.db.ExecContext(ctx, `INSERT INTO containers (id, service_spec) VALUES ($1, $2)`,
-		resp.ID, string(specBytes)); err != nil {
-		removeContainer()
-		return nil, status.Errorf(codes.Internal, "store container in database: %v", err)
+		return nil, status.Errorf(codes.Internal, "store service spec: %v", err)
 	}
 
 	return &pb.CreateContainerResponse{Response: respBytes}, nil
 }
 
 func ToDockerMounts(volumes []api.VolumeSpec, mounts []api.VolumeMount) ([]mount.Mount, error) {
-	normalisedVolumes := make([]api.VolumeSpec, len(volumes))
-	for i, v := range volumes {
-		normalisedVolumes[i] = v.SetDefaults()
-	}
-
 	dockerMounts := make([]mount.Mount, 0, len(mounts))
 	for _, m := range mounts {
-		idx := slices.IndexFunc(normalisedVolumes, func(v api.VolumeSpec) bool {
+		idx := slices.IndexFunc(volumes, func(v api.VolumeSpec) bool {
 			return v.Name == m.VolumeName
 		})
 		if idx == -1 {
@@ -797,7 +530,7 @@ func ToDockerMounts(volumes []api.VolumeSpec, mounts []api.VolumeMount) ([]mount
 				m.VolumeName)
 		}
 
-		vol := normalisedVolumes[idx]
+		vol := volumes[idx].SetDefaults()
 		if err := vol.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid volume: %w", err)
 		}
@@ -832,88 +565,43 @@ func ToDockerMounts(volumes []api.VolumeSpec, mounts []api.VolumeMount) ([]mount
 	return dockerMounts, nil
 }
 
-// injectConfigs writes config content directly into the container.
-// It processes ConfigSpecs and ConfigMounts to mount configuration content into the container filesystem.
-func (s *Server) injectConfigs(ctx context.Context, containerID string, configs []api.ConfigSpec, mounts []api.ConfigMount) error {
-	if len(configs) == 0 || len(mounts) == 0 {
-		return nil
+// ServiceSpec.Validate already checked every config reference before container creation.
+func (s *Server) injectConfigs(ctx context.Context, containerID string, spec api.ServiceSpec) error {
+	content := make(map[string][]byte, len(spec.Configs))
+	for _, config := range spec.Configs {
+		content[config.Name] = config.Content
 	}
-
-	if err := api.ValidateConfigsAndMounts(configs, mounts); err != nil {
-		return fmt.Errorf("validate configs and mounts: %w", err)
-	}
-
-	// Create a map of config name to config spec for quick lookup
-	configMap := make(map[string]api.ConfigSpec)
-	for _, config := range configs {
-		configMap[config.Name] = config
-	}
-
-	// Process each config mount
-	for _, m := range mounts {
-		config, exists := configMap[m.ConfigName]
-		if !exists {
-			return fmt.Errorf("config mount references a config that doesn't exist: '%s'", m.ConfigName)
+	for _, m := range spec.Container.ConfigMounts {
+		if m.ContainerPath == "" {
+			m.ContainerPath = filepath.Join("/", m.ConfigName)
 		}
-
-		// Determine target path in container
-		targetPath := m.ContainerPath
-		if targetPath == "" {
-			// This is the default from the Compose spec
-			targetPath = filepath.Join("/", m.ConfigName)
+		if err := s.copyConfig(ctx, containerID, m, content[m.ConfigName]); err != nil {
+			return fmt.Errorf("copy config file '%s' to container: %w", m.ConfigName, err)
 		}
-
-		// Determine file mode
-		fileMode := os.FileMode(0o444) // Default permissions
-		if m.Mode != nil {
-			fileMode = *m.Mode
-		}
-
-		uid, err := m.GetNumericUid()
-		if err != nil {
-			return fmt.Errorf("invalid Uid: %w", err)
-		}
-
-		gid, err := m.GetNumericGid()
-		if err != nil {
-			return fmt.Errorf("invalid Gid: %w", err)
-		}
-
-		// Copy the config content directly into the container
-		if err := s.copyContentToContainer(
-			ctx, containerID, config.Content, targetPath, uid, gid, fileMode,
-		); err != nil {
-			return fmt.Errorf("copy config file '%s' to container: %w", config.Name, err)
-		}
-
 		slog.Debug("Injected config into container",
-			"config", config.Name,
-			"container", containerID[:12],
-			"target", targetPath)
+			"config", m.ConfigName, "container", containerID[:12], "target", m.ContainerPath)
 	}
-
 	return nil
 }
 
-// copyContentToContainer copies content directly to a file in the container using Docker's CopyToContainer API.
-// It will create any intermediate directories in the target path that don't exist.
-func (s *Server) copyContentToContainer(ctx context.Context, containerID string, content []byte, targetPath string, uid *uint64, gid *uint64, fileMode os.FileMode) error {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-
-	// Trim leading slash(es) to avoid double slashes in the tar path
-	tarPath := strings.TrimPrefix(targetPath, "/")
-
-	// Create tar header with full path
-	header := &tar.Header{
-		Name:     tarPath,
-		Size:     int64(len(content)),
-		Mode:     int64(fileMode),
-		ModTime:  time.Now(),
-		Typeflag: tar.TypeReg,
+func (s *Server) copyConfig(ctx context.Context, containerID string, m api.ConfigMount, content []byte) error {
+	uid, err := m.GetNumericUid()
+	if err != nil {
+		return err
 	}
-
-	// Set ownership if specified
+	gid, err := m.GetNumericGid()
+	if err != nil {
+		return err
+	}
+	header := &tar.Header{
+		Name:    strings.TrimPrefix(m.ContainerPath, "/"),
+		Size:    int64(len(content)),
+		Mode:    0o444,
+		ModTime: time.Now(),
+	}
+	if m.Mode != nil {
+		header.Mode = int64(*m.Mode)
+	}
 	if uid != nil {
 		header.Uid = int(*uid)
 	}
@@ -921,7 +609,8 @@ func (s *Server) copyContentToContainer(ctx context.Context, containerID string,
 		header.Gid = int(*gid)
 	}
 
-	// Write header and content to tar archive
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(header); err != nil {
 		return fmt.Errorf("write tar header: %w", err)
 	}
@@ -932,19 +621,8 @@ func (s *Server) copyContentToContainer(ctx context.Context, containerID string,
 		return fmt.Errorf("close tar writer: %w", err)
 	}
 
-	// Always extract to root. The tar archive contains the full path, so tar will
-	// automatically create any intermediate directories that don't exist in the container.
-	if err := s.client.CopyToContainer(
-		ctx,
-		containerID,
-		"/",
-		&buf,
-		container.CopyToContainerOptions{CopyUIDGID: true},
-	); err != nil {
-		return fmt.Errorf("copy to container: %w", err)
-	}
-
-	return nil
+	// Extract at the root so Docker creates missing parent directories.
+	return s.client.CopyToContainer(ctx, containerID, "/", &buf, container.CopyToContainerOptions{CopyUIDGID: true})
 }
 
 func toDockerBindOptions(opts *api.BindOptions) *mount.BindOptions {
@@ -1058,135 +736,59 @@ func (s *Server) verifyDockerVolumesExist(ctx context.Context, mounts []mount.Mo
 	return nil
 }
 
-// InspectServiceContainer returns the container information and service specification that was used to create the
-// container with the given ID.
-func (s *Server) InspectServiceContainer(
-	ctx context.Context, req *pb.InspectContainerRequest,
-) (*pb.ServiceContainer, error) {
-	serviceCtr, err := s.service.InspectServiceContainer(ctx, req.Id)
+func (s *Server) InspectServiceContainer(ctx context.Context, req *pb.InspectContainerRequest) (*wrapperspb.BytesValue, error) {
+	ctr, err := s.service.InspectServiceContainer(ctx, req.Id)
 	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return nil, status.Error(codes.NotFound, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, dockerStatus(err)
 	}
-
-	ctrBytes, err := json.Marshal(serviceCtr.Container)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal container: %v", err)
-	}
-
-	specBytes, err := json.Marshal(serviceCtr.ServiceSpec)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal service spec: %v", err)
-	}
-
-	return &pb.ServiceContainer{
-		Container:   ctrBytes,
-		ServiceSpec: specBytes,
-	}, nil
+	return inspection(ctr)
 }
 
-// ListServiceContainers returns all containers that belong to the service with the given name or ID.
-// If req.ServiceId is empty, all service containers are returned.
 func (s *Server) ListServiceContainers(
 	ctx context.Context, req *pb.ListServiceContainersRequest,
-) (*pb.ListServiceContainersResponse, error) {
-	var opts container.ListOptions
-	if len(req.Options) > 0 {
-		if err := json.Unmarshal(req.Options, &opts); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options: %v", err)
-		}
-
-		// Handle filters separately because they implement custom JSON unmarshalling.
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(req.Options, &raw); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "unmarshal options to raw map: %v", err)
-		}
-
-		if filtersBytes, ok := raw["Filters"]; ok {
-			args, err := filters.FromJSON(string(filtersBytes))
-			if err != nil {
-				return nil, status.Errorf(codes.InvalidArgument, "unmarshal filters: %v", err)
-			}
-			opts.Filters = args
-		}
-	}
-
-	result, err := s.service.ListServiceContainers(ctx, req.ServiceId, opts)
+) (*wrapperspb.BytesValue, error) {
+	containers, err := s.service.ListServiceContainers(ctx, req.ServiceNames...)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-
-	pbContainers, err := serviceContainersToProto(result.Containers)
-	if err != nil {
-		return nil, err
-	}
-	pbHookContainers, err := serviceContainersToProto(result.HookContainers)
-	if err != nil {
-		return nil, err
-	}
-
-	return &pb.ListServiceContainersResponse{
-		Messages: []*pb.MachineServiceContainers{
-			{
-				Containers:     pbContainers,
-				HookContainers: pbHookContainers,
-			},
-		},
-	}, nil
+	return inspection(containers)
 }
 
-// serviceContainersToProto converts a slice of service containers to protobuf format.
-func serviceContainersToProto(containers []api.ServiceContainer) ([]*pb.ServiceContainer, error) {
-	pbContainers := make([]*pb.ServiceContainer, 0, len(containers))
-	for _, ctr := range containers {
-		ctrBytes, err := json.Marshal(ctr.Container)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "marshal container: %v", err)
-		}
-		specBytes, err := json.Marshal(ctr.ServiceSpec)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "marshal service spec: %v", err)
-		}
-		pbContainers = append(pbContainers, &pb.ServiceContainer{
-			Container:   ctrBytes,
-			ServiceSpec: specBytes,
-		})
+func inspection(value any) (*wrapperspb.BytesValue, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "encode owner inspection: %v", err)
 	}
-
-	return pbContainers, nil
+	return wrapperspb.Bytes(data), nil
 }
 
-// RemoveServiceContainer stops (kills after grace period) and removes a service container with the given ID.
-// The difference between this method and RemoveContainer is that it also removes the container from the machine
-// database.
+// RemoveServiceContainer removes the container before discarding its spec.
 func (s *Server) RemoveServiceContainer(ctx context.Context, req *pb.RemoveContainerRequest) (*emptypb.Empty, error) {
 	ctrID := req.Id
 	// If the ID is not a full Docker ID, inspect the container to get its full ID.
 	if !fullDockerIDRegex.MatchString(req.Id) {
 		ctr, err := s.client.ContainerInspect(ctx, req.Id)
 		if err != nil {
-			if errdefs.IsNotFound(err) {
-				return nil, status.Error(codes.NotFound, err.Error())
-			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, dockerStatus(err)
 		}
 		ctrID = ctr.ID
 	}
 
-	resp, err := s.RemoveContainer(ctx, req)
-	if err != nil {
+	var opts container.RemoveOptions
+	if err := decodeOptions(req.Options, &opts); err != nil {
 		return nil, err
 	}
-
-	if _, err = s.db.ExecContext(ctx, `DELETE FROM containers WHERE id = $1`, ctrID); err != nil {
-		slog.Error("Failed to remove container from machine database.", "err", err, "id", ctrID)
-		// Do not return an error because the container has already been removed from the Docker daemon.
-		// The orphaned db record will be ignored and eventually cleaned up by the garbage collector.
+	if err := s.client.ContainerRemove(ctx, ctrID, opts); err != nil {
+		return nil, dockerStatus(err)
 	}
 
-	return resp, nil
+	s.service.specMu.Lock()
+	defer s.service.specMu.Unlock()
+	if err := os.Remove(s.service.specPath(ctrID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Error("Failed to remove service spec.", "err", err, "id", ctrID)
+	}
+
+	return &emptypb.Empty{}, nil
 }
 
 // UpdateServiceContainer updates the requested properties of a service container in place without recreating it.
@@ -1219,94 +821,159 @@ func (s *Server) UpdateServiceContainer(
 	return &emptypb.Empty{}, nil
 }
 
-// logsHeartbeatInterval is the interval at which heartbeat entries are sent when there are no logs to stream.
 const logsHeartbeatInterval = 200 * time.Millisecond
 
-// ContainerLogs streams logs from a container.
-func (s *Server) ContainerLogs(
-	req *pb.LogsRequest, stream grpc.ServerStreamingServer[pb.LogEntry],
-) error {
-	// Stream context is cancelled when the client has disconnected or the stream has ended.
+func (s *Server) ContainerLogs(req *pb.LogsRequest, stream grpc.ServerStreamingServer[pb.LogEntry]) error {
 	ctx := stream.Context()
-
-	opts := api.ServiceLogsOptions{
-		Follow: req.Follow,
-		Tail:   int(req.Tail),
-		Since:  req.Since,
-		Until:  req.Until,
+	ctr, err := s.client.ContainerInspect(ctx, req.Id)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return status.Errorf(codes.NotFound, "inspect container '%s': %v", req.Id, err)
+		}
+		return status.Errorf(codes.Internal, "get container logs: inspect container '%s': %v", req.Id, err)
 	}
-
-	logsCh, err := s.service.ContainerLogs(ctx, req.Id, opts)
+	reader, err := s.client.ContainerLogs(ctx, req.Id, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Follow:     req.Follow,
+		Tail:       strconv.Itoa(int(req.Tail)),
+		Since:      req.Since,
+		Until:      req.Until,
+		Timestamps: true,
+	})
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			return status.Error(codes.NotFound, err.Error())
 		}
 		return status.Errorf(codes.Internal, "get container logs: %v", err)
 	}
+	stop := context.AfterFunc(ctx, func() { reader.Close() })
+	defer func() {
+		if stop() {
+			reader.Close()
+		}
+	}()
 
-	log := slog.With("container_id", req.Id, "stream_id", fmt.Sprintf("%p", stream)[2:])
-	log.Debug("Starting container logs streaming.",
-		"follow", req.Follow, "tail", req.Tail, "since", req.Since, "until", req.Until)
-
-	// Heartbeats are needed only when following logs to let the client know when there are no new log entries
-	// to allow it to advance the watermark of last received log timestamp.
-	var heartbeatCh <-chan time.Time
-	if req.Follow {
-		heartbeatTicker := time.NewTicker(logsHeartbeatInterval)
-		defer heartbeatTicker.Stop()
-		heartbeatCh = heartbeatTicker.C
+	send := func(entry *pb.LogEntry) error {
+		if err := stream.Send(entry); err != nil {
+			if entry.Stream == pb.LogEntry_HEARTBEAT {
+				return status.Errorf(codes.Internal, "send log stream heartbeat: %v", err)
+			}
+			return status.Errorf(codes.Internal, "send log entry: %v", err)
+		}
+		return nil
 	}
+	tty := ctr.Config != nil && ctr.Config.Tty
+	if req.Follow {
+		err = followContainerLogs(ctx, reader, tty, send)
+	} else {
+		err = copyContainerLogs(reader, tty, send)
+	}
+	if status.Code(err) == codes.Internal {
+		return err
+	}
+	if ctx.Err() != nil {
+		return status.Error(codes.Canceled, ctx.Err().Error())
+	}
+	if err != nil {
+		return status.Errorf(codes.Internal, "copy container logs: %v", err)
+	}
+	return nil
+}
 
-	started := time.Now()
-	lastSent := time.Time{}
-
-	for {
-		select {
-		case entry, ok := <-logsCh:
-			if !ok {
-				// Channel closed, no more log entries.
+// Docker can block on an idle container. Keep a single gRPC sender free to advance the merger's watermark.
+func followContainerLogs(ctx context.Context, reader io.Reader, tty bool, send func(*pb.LogEntry) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	entries := make(chan *pb.LogEntry)
+	done := make(chan error, 1)
+	go func() {
+		done <- copyContainerLogs(reader, tty, func(entry *pb.LogEntry) error {
+			select {
+			case entries <- entry:
 				return nil
+			case <-ctx.Done():
+				return ctx.Err()
 			}
+		})
+	}()
 
-			if entry.Err != nil {
-				return status.Error(codes.Internal, entry.Err.Error())
-			}
-
-			pbEntry := &pb.LogEntry{
-				Stream:    api.LogStreamTypeToProto(entry.Stream),
-				Timestamp: timestamppb.New(entry.Timestamp),
-				Message:   entry.Message,
-			}
-			if err = stream.Send(pbEntry); err != nil {
-				return status.Errorf(codes.Internal, "send log entry: %v", err)
-			}
-			lastSent = entry.Timestamp
-
-		case now := <-heartbeatCh:
-			// Only send heartbeat if no log entries have been sent since the last heartbeat interval or
-			// if no log entries have been sent at all for at least a heartbeat interval since starting.
-			if now.Sub(lastSent) < logsHeartbeatInterval ||
-				(lastSent.IsZero() && now.Sub(started) < logsHeartbeatInterval) {
+	lastSent := time.Now()
+	ticker := time.NewTicker(logsHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		var entry *pb.LogEntry
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-done:
+			return err
+		case entry = <-entries:
+		case now := <-ticker.C:
+			if now.Sub(lastSent) < logsHeartbeatInterval {
 				continue
 			}
-
-			// Use the timestamp one heartbeat in the past to be conservative. This reduces the chance of sending
-			// a timestamp that is greater than a log entry currently being parsed but not yet sent, which would
-			// cause the client to incorrectly believe it has received all logs up to that point.
-			heartbeat := &pb.LogEntry{
+			// Leave room for an earlier Docker frame still being decoded.
+			entry = &pb.LogEntry{
 				Stream:    pb.LogEntry_HEARTBEAT,
 				Timestamp: timestamppb.New(now.Add(-logsHeartbeatInterval)),
 			}
-			if err = stream.Send(heartbeat); err != nil {
-				return status.Errorf(codes.Internal, "send log stream heartbeat: %v", err)
-			}
-			lastSent = heartbeat.Timestamp.AsTime()
-			log.Debug("Sent log stream heartbeat.", "timestamp", lastSent)
+		}
+		if err := send(entry); err != nil {
+			return err
+		}
+		lastSent = entry.Timestamp.AsTime()
+	}
+}
 
-		case <-ctx.Done():
-			return status.Error(codes.Canceled, ctx.Err().Error())
+func copyContainerLogs(src io.Reader, tty bool, send func(*pb.LogEntry) error) error {
+	stdout := logWriter{pb.LogEntry_STDOUT, send}
+	if !tty {
+		_, err := stdcopy.StdCopy(stdout, logWriter{pb.LogEntry_STDERR, send}, src)
+		return err
+	}
+
+	// TTY logs have no Docker frame headers. Keep the newline and any partial final line.
+	reader := bufio.NewReader(src)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			if _, writeErr := stdout.Write(line); writeErr != nil {
+				return writeErr
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 	}
+}
+
+type logWriter struct {
+	stream pb.LogEntry_StreamType
+	send   func(*pb.LogEntry) error
+}
+
+func (w logWriter) Write(data []byte) (int, error) {
+	var timestamp time.Time
+	message := data
+	if len(data) > 30 && data[4] == '-' && data[7] == '-' && data[10] == 'T' {
+		if prefix, rest, ok := bytes.Cut(data, []byte(" ")); ok {
+			timestamp, _ = time.Parse(time.RFC3339Nano, string(prefix))
+			message = rest
+		}
+	}
+	err := w.send(&pb.LogEntry{
+		Stream:    w.stream,
+		Timestamp: timestamppb.New(timestamp),
+		Message:   bytes.Clone(message), // StdCopy reuses its buffer after Write returns.
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(data), nil
 }
 
 // receiveExecConfig receives and validates the initial exec configuration from the stream.
@@ -1384,40 +1051,6 @@ func (s *Server) handleServerExecInput(
 	}
 }
 
-// handleServerExecOutput reads from Docker stdout/stderr and writes to the gRPC stream.
-func (s *Server) handleServerExecOutput(
-	stream pb.Docker_ExecContainerServer,
-	attachResp types.HijackedResponse,
-	execID string,
-	tty bool,
-) error {
-	slog.Debug("Output goroutine started", "exec_id", execID, "tty", tty)
-	defer slog.Debug("Output goroutine exited", "exec_id", execID)
-
-	if tty {
-		// In TTY mode, all output is stdout - copy directly to stream
-		stdoutWriter := &grpcStreamWriter{stream: stream, isStderr: false}
-		_, err := io.Copy(stdoutWriter, attachResp.Reader)
-		if err != nil && err != io.EOF {
-			return fmt.Errorf("copy tty output: %w", err)
-		}
-		return nil
-	} else {
-		// In non-TTY mode, Docker multiplexes stdout/stderr with headers
-		// Use stdcopy to demultiplex
-		slog.Debug("Starting StdCopy for non-TTY", "exec_id", execID)
-		stdoutWriter := &grpcStreamWriter{stream: stream, isStderr: false}
-		stderrWriter := &grpcStreamWriter{stream: stream, isStderr: true}
-
-		written, err := stdcopy.StdCopy(stdoutWriter, stderrWriter, attachResp.Reader)
-		slog.Debug("StdCopy completed", "exec_id", execID, "bytes", written, "err", err)
-		if err != nil && err != io.EOF {
-			return fmt.Errorf("demultiplex docker output: %w", err)
-		}
-		return nil
-	}
-}
-
 // grpcStreamWriter is a writer that sends data to a gRPC stream as stdout or stderr.
 type grpcStreamWriter struct {
 	stream   pb.Docker_ExecContainerServer
@@ -1425,18 +1058,12 @@ type grpcStreamWriter struct {
 }
 
 func (w *grpcStreamWriter) Write(p []byte) (n int, err error) {
-	data := make([]byte, len(p))
-	copy(data, p)
-
-	var resp *pb.ExecContainerResponse
+	data := bytes.Clone(p)
+	resp := &pb.ExecContainerResponse{}
 	if w.isStderr {
-		resp = &pb.ExecContainerResponse{
-			Payload: &pb.ExecContainerResponse_Stderr{Stderr: data},
-		}
+		resp.Payload = &pb.ExecContainerResponse_Stderr{Stderr: data}
 	} else {
-		resp = &pb.ExecContainerResponse{
-			Payload: &pb.ExecContainerResponse_Stdout{Stdout: data},
-		}
+		resp.Payload = &pb.ExecContainerResponse_Stdout{Stdout: data}
 	}
 
 	if err := w.stream.Send(resp); err != nil {
@@ -1515,12 +1142,7 @@ func (s *Server) ExecContainer(stream pb.Docker_ExecContainerServer) error {
 
 	// Create a cancelable context for the input handler
 	handlerCtx, cancelInput := context.WithCancel(ctx)
-	defer cancelInput()
 
-	// Create a channel to wait for output completion
-	outputDone := make(chan error, 1)
-
-	// Start stdin handler if stdin is attached
 	if dockerExecOpts.AttachStdin {
 		go func() {
 			err := s.handleServerExecInput(handlerCtx, stream, attachConn, execResp.ID, dockerExecOpts.Tty)
@@ -1533,26 +1155,22 @@ func (s *Server) ExecContainer(stream pb.Docker_ExecContainerServer) error {
 		attachConn.CloseWrite()
 	}
 
-	// Start output handler
-	// We only wait for this goroutine to complete - it signals when the exec process finishes
-	go func() {
-		outputDone <- s.handleServerExecOutput(stream, attachConn, execResp.ID, dockerExecOpts.Tty)
-	}()
-
-	// Wait for the output goroutine to complete (it signals when done)
-	// We only wait for the output handler goroutine, not for the stdin one.
-	outputErr := <-outputDone
+	// Docker multiplexes stdout and stderr only for non-TTY sessions.
+	stdout := &grpcStreamWriter{stream: stream}
+	if dockerExecOpts.Tty {
+		_, err = io.Copy(stdout, attachConn.Reader)
+	} else {
+		stderr := &grpcStreamWriter{stream: stream, isStderr: true}
+		_, err = stdcopy.StdCopy(stdout, stderr, attachConn.Reader)
+	}
+	cancelInput()
 	if ctx.Err() != nil {
 		// The attached connection may have been closed before the process exited, so don't report an exit code.
 		return status.FromContextError(ctx.Err()).Err()
 	}
-	if outputErr != nil {
-		slog.Warn("Error in exec output handler", "err", outputErr, "exec_id", execResp.ID)
+	if err != nil && err != io.EOF {
+		slog.Warn("Error in exec output handler", "err", err, "exec_id", execResp.ID)
 	}
-	// Do a best-effort cancellation of the stdin handler.
-	// We can't guarantee immediate exit because it may be blocked on stream.Recv(), but at
-	// least we want to send a cancel signal explicitly.
-	cancelInput()
 
 	inspectResp, err := s.client.ContainerExecInspect(ctx, execResp.ID)
 	if err != nil {
@@ -1570,4 +1188,94 @@ func (s *Server) ExecContainer(stream pb.Docker_ExecContainerServer) error {
 	}
 
 	return nil
+}
+
+// PresentImageBlobs is a hint. If the store is unavailable Docker can still load a full archive.
+func (s *Server) PresentImageBlobs(ctx context.Context, req *pb.ImageBlobs) (*pb.ImageBlobs, error) {
+	var present pb.ImageBlobs
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	info, err := s.client.Info(ctx)
+	if err != nil || !usesContainerd(info) || info.Containerd == nil {
+		return &present, nil
+	}
+	store := info.Containerd
+	if !filepath.IsAbs(store.Address) || store.Namespaces.Containers == "" {
+		return &present, nil
+	}
+	conn, err := grpc.NewClient("unix://"+store.Address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return &present, nil
+	}
+	defer conn.Close()
+	blobs := content.NewContentClient(conn)
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("containerd-namespace", store.Namespaces.Containers))
+	for _, d := range req.Digests {
+		if err := digest.Digest(d).Validate(); err != nil {
+			return nil, status.Error(codes.InvalidArgument, "invalid image blob digest")
+		}
+		_, err := blobs.Info(ctx, &content.InfoRequest{Digest: d})
+		switch status.Code(err) {
+		case codes.OK:
+			present.Digests = append(present.Digests, d)
+		case codes.NotFound:
+		default:
+			return &present, nil
+		}
+	}
+	return &present, nil
+}
+
+type imageReader struct {
+	pb.Docker_LoadImageServer
+	pending []byte
+}
+
+func (r *imageReader) Read(p []byte) (int, error) {
+	for len(r.pending) == 0 {
+		chunk, err := r.Recv()
+		if err != nil {
+			return 0, err
+		}
+		r.pending = chunk.Data
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
+}
+
+func (s *Server) LoadImage(stream pb.Docker_LoadImageServer) error {
+	resp, err := s.client.ImageLoad(stream.Context(), &imageReader{Docker_LoadImageServer: stream}, client.ImageLoadWithQuiet(true))
+	if err != nil {
+		return status.Errorf(codes.Internal, "load image: %v", err)
+	}
+	defer resp.Body.Close()
+	if err := checkLoad(resp.Body); err != nil {
+		return err
+	}
+	return stream.SendAndClose(&emptypb.Empty{})
+}
+
+// Docker may report an unpack failure as plain progress after "Loaded image".
+func checkLoad(body io.Reader) error {
+	decoder := json.NewDecoder(body)
+	for {
+		var msg jsonmessage.JSONMessage
+		err := decoder.Decode(&msg)
+		if err == io.EOF && decoder.InputOffset() > 0 {
+			return nil
+		}
+		if err != nil {
+			return status.Errorf(codes.Internal, "decode Docker load response: %v", err)
+		}
+		if msg.Error != nil {
+			return status.Error(codes.Internal, msg.Error.Message)
+		}
+		if msg.ErrorMessage != "" {
+			return status.Error(codes.Internal, msg.ErrorMessage)
+		}
+		if strings.HasPrefix(strings.TrimSpace(msg.Stream), "Error unpacking image") {
+			return status.Error(codes.Internal, strings.TrimSpace(msg.Stream))
+		}
+	}
 }
