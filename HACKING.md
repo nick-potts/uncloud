@@ -66,10 +66,12 @@ GOOS=linux GOARCH=amd64 go build -o uncloudd ./cmd/uncloudd
 
 ## Testing
 
-Run all tests (unit and e2e):
+Follow the [Uncloud-in-Docker setup](#uncloud-in-docker-ucind) first. The ingress tests run a local
+Caddy process. These commands run the unit and end-to-end tests with the same tools as CI.
 
 ```shell
-make test
+export UNCLOUD_TEST_WAYPOST="$(command -v post)"
+mise exec caddy@2.11.9 -- make test
 ```
 
 ### End-to-end tests

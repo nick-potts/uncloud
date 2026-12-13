@@ -54,7 +54,7 @@ jobs:
           mise ucind:image
           export PATH="$PWD/../waypost/target/release:$PATH"
           export UNCLOUD_TEST_WAYPOST="$PWD/../waypost/target/release/post"
-          make test
+          mise exec caddy@2.11.9 -- make test
     timeout-minutes: 15
 
   check-protobuf:
