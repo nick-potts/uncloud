@@ -13,7 +13,6 @@ import (
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/completion"
 	"github.com/psviderski/uncloud/internal/cli/tui"
-	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/spf13/cobra"
 )
@@ -80,35 +79,14 @@ func scale(ctx context.Context, uncli *cli.CLI, opts scaleOptions) error {
 	}
 	defer clusterClient.Close()
 
-	svc, err := clusterClient.InspectService(ctx, opts.service)
+	plan, currentReplicas, err := deploy.PlanScale(ctx, clusterClient, opts.service, opts.replicas)
 	if err != nil {
-		return fmt.Errorf("inspect service '%s': %w", opts.service, err)
-	}
-
-	if svc.Mode != api.ServiceModeReplicated {
-		return fmt.Errorf("scaling is only supported for services in %s mode, service '%s' is in %s mode",
-			api.ServiceModeReplicated, svc.Name, svc.Mode)
-	}
-
-	currentReplicas := uint(len(svc.Containers))
-
-	if currentReplicas == opts.replicas {
-		fmt.Printf("Service %s already has %s replicas. No changes required.\n",
-			tui.NameStyle.Render(svc.Name), tui.Bold.Render(fmt.Sprintf("%d", currentReplicas)))
-		return nil
-	}
-
-	// TODO: Check if all containers have the same spec. If not, prompt user to choose which one to scale.
-	//  This can happen if a service deployment failed midway and some containers were not updated.
-	spec := svc.Containers[0].Container.ServiceSpec
-	spec.Replicas = opts.replicas
-	plan, err := deploy.PlanService(ctx, clusterClient, spec, deploy.Options{})
-	if err != nil {
-		return fmt.Errorf("plan deployment: %w", err)
+		return fmt.Errorf("plan scaling of service %q: %w", opts.service, err)
 	}
 
 	if len(plan.Operations) == 0 {
-		fmt.Printf("Service %s is already scaled to %d replicas.\n", tui.NameStyle.Render(svc.Name), opts.replicas)
+		fmt.Printf("Service %s already has %s replicas. No changes required.\n",
+			tui.NameStyle.Render(plan.ServiceName), tui.Bold.Render(fmt.Sprintf("%d", currentReplicas)))
 		return nil
 	}
 
@@ -162,7 +140,7 @@ func scale(ctx context.Context, uncli *cli.CLI, opts scaleOptions) error {
 	}
 
 	title := fmt.Sprintf("Scaling service %s (%d → %d replicas)",
-		tui.NameStyle.Render(svc.Name), currentReplicas, opts.replicas)
+		tui.NameStyle.Render(plan.ServiceName), currentReplicas, opts.replicas)
 	err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
 		if err := plan.Execute(ctx, clusterClient); err != nil {
 			return fmt.Errorf("deploy service: %w", err)

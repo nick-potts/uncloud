@@ -37,30 +37,16 @@ func InspectClusterState(ctx context.Context, cli Client, withVolumes bool, serv
 	if err != nil {
 		return nil, fmt.Errorf("list machines: %w", err)
 	}
-	var volumes []api.MachineVolume
-	if withVolumes {
-		volumes, err = cli.ListVolumes(ctx, nil)
-		if err != nil {
-			return nil, fmt.Errorf("list volumes: %w", err)
-		}
-	}
 
-	var machines []*Machine
+	state := &ClusterState{}
 	for _, m := range machineMembers {
-		machine := &Machine{
-			Info: m.Machine,
-		}
-
-		for _, v := range volumes {
-			if v.MachineID == m.Machine.Id {
-				machine.Volumes = append(machine.Volumes, v.Volume)
-			}
-		}
-
-		machines = append(machines, machine)
+		state.Machines = append(state.Machines, &Machine{Info: m.Machine})
 	}
-
-	state := &ClusterState{Machines: machines}
+	if withVolumes {
+		if err := state.InspectVolumes(ctx, cli); err != nil {
+			return nil, err
+		}
+	}
 	if len(services) > 0 && services[0] != "" {
 		// Read all replicas, including ingress, in the same live Docker request per owner.
 		if !slices.Contains(services, api.CaddyServiceName) {
@@ -74,6 +60,23 @@ func InspectClusterState(ctx context.Context, cli Client, withVolumes bool, serv
 		state.Proxies = caddy.MachineIDs()
 	}
 	return state, nil
+}
+
+// InspectVolumes loads existing Docker volumes for placement on the inspected machines.
+func (s *ClusterState) InspectVolumes(ctx context.Context, cli api.VolumeClient) error {
+	volumes, err := cli.ListVolumes(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("list volumes: %w", err)
+	}
+	for _, m := range s.Machines {
+		m.Volumes = nil
+		for _, v := range volumes {
+			if v.MachineID == m.Info.Id {
+				m.Volumes = append(m.Volumes, v.Volume)
+			}
+		}
+	}
+	return nil
 }
 
 // Machine returns the machine with the given name or ID from the cluster state.

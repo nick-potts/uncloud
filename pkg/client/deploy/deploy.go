@@ -425,6 +425,54 @@ func PlanVolumes(state *scheduler.ClusterState, serviceSpecs []api.ServiceSpec) 
 	return ops, nil
 }
 
+// PlanScale returns the scaling plan and the replica count from the same complete inspection.
+func PlanScale(ctx context.Context, cli Client, nameOrID string, replicas uint) (ServicePlan, uint, error) {
+	if replicas == 0 {
+		return ServicePlan{}, 0, errors.New("scaling to zero replicas is not supported")
+	}
+	state, err := scheduler.InspectClusterState(ctx, cli, false, nameOrID)
+	if err != nil {
+		return ServicePlan{}, 0, fmt.Errorf("inspect cluster state: %w", err)
+	}
+
+	svc, found := state.Services[nameOrID]
+	for _, candidate := range state.Services {
+		if candidate.ID == nameOrID {
+			svc, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		return ServicePlan{}, 0, api.ErrNotFound
+	}
+	if svc.Mode != api.ServiceModeReplicated {
+		return ServicePlan{}, 0, fmt.Errorf("scaling is only supported for services in %s mode, service '%s' is in %s mode",
+			api.ServiceModeReplicated, svc.Name, svc.Mode)
+	}
+	current := uint(len(svc.Containers))
+	if current == 0 {
+		return ServicePlan{}, 0, fmt.Errorf("service %q has no replicas to scale", svc.Name)
+	}
+
+	// TODO: Let the user choose a spec if a failed deployment left different versions.
+	spec := svc.Containers[0].Container.ServiceSpec
+	if spec.Name != svc.Name {
+		return ServicePlan{}, 0, fmt.Errorf("service %q has a replica with a spec for %q", svc.Name, spec.Name)
+	}
+	spec.Replicas = replicas
+	if current == replicas {
+		plan, err := newEmptyServicePlan(&svc, spec)
+		return plan, current, err
+	}
+	if len(spec.MountedDockerVolumes()) > 0 {
+		if err := state.InspectVolumes(ctx, cli); err != nil {
+			return ServicePlan{}, 0, err
+		}
+	}
+	plan, err := PlanServiceWithState(ctx, cli, state, spec, Options{})
+	return plan, current, err
+}
+
 // PlanService inspects the service and its placement before planning a rolling deployment.
 func PlanService(ctx context.Context, cli Client, spec api.ServiceSpec, opts Options) (ServicePlan, error) {
 	state, err := scheduler.InspectClusterState(ctx, cli, len(spec.MountedDockerVolumes()) != 0, spec.Name)
