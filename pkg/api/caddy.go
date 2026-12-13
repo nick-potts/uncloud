@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"strings"
 	"time"
 )
@@ -39,4 +40,38 @@ func (c *CaddySpec) Equals(other *CaddySpec) bool {
 	}
 
 	return strings.TrimSpace(c.Config) == strings.TrimSpace(other.Config)
+}
+
+// SharesCaddyCertificates covers the layout that uc caddy deploy controls.
+// Even an explicit file_system option may put the keys in a different directory.
+func (s *ServiceSpec) SharesCaddyCertificates() bool {
+	_, managed := s.Labels[LabelCaddyManaged]
+	return s.Name == CaddyServiceName && managed && storageOption(s.CaddyConfig()) == ""
+}
+
+func storageOption(config string) string {
+	for line := range strings.Lines(config) {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.Trim(fields[0], "\"`") == "storage" {
+			return strings.Trim(fields[1], "\"`")
+		}
+	}
+	return ""
+}
+
+// CaddyStorageModule returns the configured storage module or Caddy's default.
+func CaddyStorageModule(config string) string {
+	if storage := storageOption(config); storage != "" {
+		return storage
+	}
+	return "file_system"
+}
+
+// ValidateCaddyStorage prevents replacing an existing store with an empty directory.
+func ValidateCaddyStorage(config string) error {
+	if CaddyStorageModule(config) == "uncloud" {
+		return errors.New("'storage uncloud' is no longer supported. Export the old store before retiring the cluster " +
+			"and import it on the first new Caddy machine")
+	}
+	return nil
 }

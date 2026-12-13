@@ -2,6 +2,7 @@ package operation
 
 import (
 	"context"
+	"strings"
 
 	"github.com/psviderski/uncloud/pkg/api"
 )
@@ -19,5 +20,23 @@ type Operation interface {
 type Client interface {
 	api.ContainerClient
 	api.VolumeClient
+	SetCaddyIngress(ctx context.Context, ids []string) error
 	DrainBackend(ctx context.Context, oldID string, replacement api.MachineServiceContainer, proxies []string) error
+}
+
+// SetCaddyIngress grants certificate access to the planned Caddy machines.
+type SetCaddyIngress struct {
+	MachineIDs   []string
+	MachineNames []string
+}
+
+func (op *SetCaddyIngress) Execute(ctx context.Context, cli Client) error {
+	return cli.SetCaddyIngress(ctx, op.MachineIDs)
+}
+
+func (op *SetCaddyIngress) Format() string {
+	if len(op.MachineIDs) == 0 {
+		return "revoke access to shared HTTPS certificates"
+	}
+	return "share HTTPS certificates and keys with " + strings.Join(op.MachineNames, ", ")
 }

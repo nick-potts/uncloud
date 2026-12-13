@@ -120,7 +120,16 @@ func (cli *Client) inspectServices(ctx context.Context, names []string, allowPar
 }
 
 func (cli *Client) RemoveService(ctx context.Context, id string) error {
-	return cli.forEachContainer(ctx, id, true, func(cli api.ContainerOperations, ctx context.Context, id string) error {
+	svc, err := cli.InspectService(ctx, id)
+	if err != nil {
+		return err
+	}
+	if svc.Name == CaddyServiceName {
+		if err := cli.SetCaddyIngress(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return cli.forEachContainer(ctx, svc, true, func(cli api.ContainerOperations, ctx context.Context, id string) error {
 		if err := cli.StopContainer(ctx, id, container.StopOptions{}); err != nil && !errors.Is(err, api.ErrNotFound) {
 			return fmt.Errorf("stop: %w", err)
 		}
@@ -136,20 +145,24 @@ func (cli *Client) RemoveService(ctx context.Context, id string) error {
 }
 
 func (cli *Client) StopService(ctx context.Context, id string, opts container.StopOptions) error {
-	return cli.forEachContainer(ctx, id, true, func(cli api.ContainerOperations, ctx context.Context, id string) error {
+	svc, err := cli.InspectService(ctx, id)
+	if err != nil {
+		return err
+	}
+	return cli.forEachContainer(ctx, svc, true, func(cli api.ContainerOperations, ctx context.Context, id string) error {
 		return cli.StopContainer(ctx, id, opts)
 	})
 }
 
 func (cli *Client) StartService(ctx context.Context, id string) error {
-	return cli.forEachContainer(ctx, id, false, api.ContainerOperations.StartContainer)
-}
-
-func (cli *Client) forEachContainer(ctx context.Context, id string, includeHooks bool, run func(api.ContainerOperations, context.Context, string) error) error {
 	svc, err := cli.InspectService(ctx, id)
 	if err != nil {
 		return err
 	}
+	return cli.forEachContainer(ctx, svc, false, api.ContainerOperations.StartContainer)
+}
+
+func (cli *Client) forEachContainer(ctx context.Context, svc api.Service, includeHooks bool, run func(api.ContainerOperations, context.Context, string) error) error {
 	containers := svc.Containers
 	if includeHooks {
 		containers = append(containers, svc.HookContainers...)

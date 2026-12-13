@@ -186,13 +186,18 @@ func FormatComposeSummary(volumes []*operation.CreateVolumeOperation, services [
 func formatSummary(volumes []*operation.CreateVolumeOperation, services []*ServicePlan, groupResumes bool) string {
 	machines := make(map[string]bool)
 	creates := len(volumes)
-	var resumes, startFirst, stopFirst, updates, removes int
+	var resumes, startFirst, stopFirst, updates, removes, access int
 	for _, v := range volumes {
 		machines[v.MachineID] = true
 	}
 	for _, service := range services {
 		for _, op := range service.Operations {
 			switch o := op.(type) {
+			case *operation.SetCaddyIngress:
+				access++
+				for _, id := range o.MachineIDs {
+					machines[id] = true
+				}
 			case *operation.RunContainerOperation:
 				machines[o.MachineID] = true
 				switch {
@@ -224,6 +229,7 @@ func formatSummary(volumes []*operation.CreateVolumeOperation, services []*Servi
 			parts = append(parts, style.Bold(true).Render(strconv.Itoa(count))+" "+style.Render(label))
 		}
 	}
+	add(access, "certificate access change", tui.Yellow)
 	add(creates, "create", tui.Green)
 	add(resumes, "resume", tui.Green)
 	add(startFirst, "replace (start-first)", tui.Green)

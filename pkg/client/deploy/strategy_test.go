@@ -835,3 +835,40 @@ func TestPlanUsesIngressOwnersInExecutionOrder(t *testing.T) {
 	require.Equal(t, []string{"b"}, state.Proxies)
 	require.Equal(t, []string{"a"}, before)
 }
+
+func TestCaddyGrantFollowsPlannedPlacement(t *testing.T) {
+	state := &scheduler.ClusterState{
+		Machines: []*scheduler.Machine{
+			{Info: &pb.MachineInfo{Id: "a", Name: "east", CaddyIngress: true}},
+			{Info: &pb.MachineInfo{Id: "b", Name: "west"}},
+		},
+	}
+	spec := api.ServiceSpec{
+		Name: api.CaddyServiceName, Mode: api.ServiceModeGlobal,
+		Labels:    map[string]string{api.LabelCaddyManaged: ""},
+		Placement: api.Placement{Machines: []string{"west"}},
+		Container: api.ContainerSpec{Image: "caddy:2"},
+	}
+	plan, err := (Options{}).plan(state, nil, spec)
+	require.NoError(t, err)
+	require.Equal(t, &operation.SetCaddyIngress{MachineIDs: []string{"b"}, MachineNames: []string{"west"}}, plan.Operations[0])
+	require.Contains(t, plan.Format(), "share HTTPS certificates and keys with west")
+	state.Machines[0].Info.CaddyIngress = false
+	state.Machines[1].Info.CaddyIngress = true
+	plan, err = (Options{}).plan(state, nil, spec)
+	require.NoError(t, err)
+	require.IsType(t, &operation.RunContainerOperation{}, plan.Operations[0])
+
+	for _, module := range []string{"redis", "file_system /custom"} {
+		spec.Caddy = &api.CaddySpec{Config: "{\n storage " + module + "\n}"}
+		plan, err = (Options{}).plan(state, nil, spec)
+		require.NoError(t, err)
+		require.Equal(t, &operation.SetCaddyIngress{}, plan.Operations[0])
+	}
+	spec.Caddy = nil
+	// Replacing managed Caddy with an unrelated service of the same name revokes access.
+	spec.Labels = nil
+	plan, err = (Options{}).plan(state, nil, spec)
+	require.NoError(t, err)
+	require.Equal(t, &operation.SetCaddyIngress{}, plan.Operations[0])
+}

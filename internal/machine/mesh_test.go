@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,20 @@ func TestMeshTwoMachines(t *testing.T) {
 	require.Len(t, members.Machines, 2)
 	require.Equal(t, pb.MachineMember_UP, members.Machines[1].State)
 	require.Equal(t, "v2", members.Machines[1].Machine.DockerVersion)
+
+	operator, err := client.Visit(ctx, pair.Admin, first.Id)
+	require.NoError(t, err)
+	defer operator.Close()
+	require.Error(t, operator.SetCaddyIngress(ctx, []string{"unknown"}))
+	for _, ids := range [][]string{{first.Id}, {second.Id}, nil, {second.Id}} {
+		require.NoError(t, operator.SetCaddyIngress(ctx, ids))
+		for _, replica := range []*store.Store{a, b} {
+			require.Eventually(t, func() bool {
+				active, _ := replica.Ingress()
+				return slices.Equal(active, ids)
+			}, 3*time.Second, 10*time.Millisecond)
+		}
+	}
 
 	// Even identical Docker IDs belong to separate publishers.
 	containerFor := func(service string) []api.Replica {
@@ -177,6 +192,8 @@ func TestMeshTwoMachines(t *testing.T) {
 	}
 	// An owner can still publish locally. A new publication is never admission.
 	_ = b.PublishContainers(ctx, containerFor("other"))
+	active, _ := a.Ingress()
+	require.Empty(t, active)
 	left, _, err = a.Containers()
 	require.NoError(t, err)
 	require.Empty(t, left)

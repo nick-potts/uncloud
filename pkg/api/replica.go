@@ -23,6 +23,9 @@ type Replica struct {
 	Hook        bool   `json:",omitempty"`
 	Healthy     bool
 
+	// This describes the local Caddy layout. Only signed membership grants key access.
+	ShareCertificates bool `json:",omitempty"`
+
 	// An ingress can answer a challenge before it passes a health check.
 	Running   bool   `json:",omitempty"`
 	Accepting bool   `json:",omitempty"`
@@ -48,6 +51,7 @@ func (c *ServiceContainer) Replica() Replica {
 
 	replica.Healthy = c.Healthy()
 	if replica.ServiceName == CaddyServiceName {
+		replica.ShareCertificates = c.ServiceSpec.SharesCaddyCertificates()
 		replica.Running = c.State.Running
 		replica.Accepting = c.State.Running && !c.State.Paused && !c.State.Restarting
 		replica.StartedAt = c.State.StartedAt

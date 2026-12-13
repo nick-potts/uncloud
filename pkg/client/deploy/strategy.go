@@ -121,6 +121,24 @@ func (plan *ServicePlan) assignReplacements(
 	if plan.Spec.Name == api.CaddyServiceName {
 		// Subsequent services use the Caddy instances left by this plan.
 		state.Proxies = slices.Sorted(maps.Keys(backends))
+
+		// Grant once for the whole placement before the first Caddy starts.
+		// An interrupted deploy keeps that intent until the next deployment.
+		var ids, names []string
+		if plan.Spec.SharesCaddyCertificates() {
+			ids = state.Proxies
+			for _, id := range ids {
+				name, _ := state.MachineName(id)
+				names = append(names, name)
+			}
+		}
+		for _, machine := range state.Machines {
+			if machine.Info.CaddyIngress != slices.Contains(ids, machine.Info.Id) {
+				op := &operation.SetCaddyIngress{MachineIDs: ids, MachineNames: names}
+				plan.Operations = append([]operation.Operation{op}, plan.Operations...)
+				break
+			}
+		}
 	}
 	return nil
 }
