@@ -24,7 +24,9 @@ type Config struct {
 	PublicKey  secret.Secret
 	// Endpoints are this machine's own WireGuard endpoints advertised to other machines.
 	Endpoints []netip.AddrPort `json:",omitempty"`
-	Peers     []PeerConfig     `json:",omitempty"`
+	// Preferred maps peer public keys to selected alternatives to their first advertised endpoint.
+	Preferred map[string]netip.AddrPort `json:",omitempty"`
+	Peers     []PeerConfig              `json:",omitempty"`
 }
 
 type PeerConfig struct {
@@ -32,7 +34,7 @@ type PeerConfig struct {
 	// ManagementIP is the IPv6 address assigned to the peer within the WireGuard network. This address is used
 	// for cluster management traffic, such as gRPC communication with the machine API server.
 	ManagementIP netip.Addr
-	Endpoint     *netip.AddrPort  `json:",omitempty"`
+	Endpoint     netip.AddrPort   `json:",omitempty"`
 	AllEndpoints []netip.AddrPort `json:",omitempty"`
 	PublicKey    secret.Secret
 }
@@ -92,11 +94,8 @@ func (c Config) toDeviceConfig(currentPeers []wgtypes.Peer) (wgtypes.Config, err
 			AllowedIPs:                  allowedIPs,
 			PersistentKeepaliveInterval: &persistentKeepalive,
 		}
-		if peerConfig.Endpoint != nil {
-			wgPeerConfigs[i].Endpoint = &net.UDPAddr{
-				IP:   peerConfig.Endpoint.Addr().AsSlice(),
-				Port: int(peerConfig.Endpoint.Port()),
-			}
+		if peerConfig.Endpoint.IsValid() {
+			wgPeerConfigs[i].Endpoint = net.UDPAddrFromAddrPort(peerConfig.Endpoint)
 		}
 
 		newPeersSet[wgPeerConfigs[i].PublicKey.String()] = struct{}{}

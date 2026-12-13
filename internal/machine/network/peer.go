@@ -24,21 +24,24 @@ type peer struct {
 	status                 string
 }
 
-func newPeer(config PeerConfig, wgPeer *wgtypes.Peer) *peer {
-	p := &peer{
-		config: config,
-		status: PeerStatusUnknown,
+func (c *PeerConfig) selectEndpoint(live *wgtypes.Peer, preferred netip.AddrPort) {
+	switch {
+	case live != nil && live.Endpoint != nil && slices.Contains(c.AllEndpoints, live.Endpoint.AddrPort()):
+		c.Endpoint = live.Endpoint.AddrPort()
+	case slices.Contains(c.AllEndpoints, preferred):
+		c.Endpoint = preferred
+	case len(c.AllEndpoints) > 0:
+		c.Endpoint = c.AllEndpoints[0]
+	default:
+		c.Endpoint = netip.AddrPort{}
 	}
-	if p.config.Endpoint != nil {
+}
+
+func newPeer(config PeerConfig, wgPeer *wgtypes.Peer) *peer {
+	p := &peer{config: config, status: PeerStatusUnknown}
+	// Keep the handshake history when the device already uses this endpoint.
+	if config.Endpoint.IsValid() && (wgPeer == nil || wgPeer.Endpoint == nil || wgPeer.Endpoint.AddrPort() != config.Endpoint) {
 		p.lastEndpointChangeTime = time.Now()
-		// Reset the endpoint change time if the endpoint is the same as the one in the current WireGuard peer.
-		// This is to avoid unnecessary endpoint rotation for the already connected peer.
-		if wgPeer != nil && wgPeer.Endpoint != nil {
-			wgEndpoint := wgPeer.Endpoint.AddrPort()
-			if *p.config.Endpoint == wgEndpoint {
-				p.lastEndpointChangeTime = time.Time{}
-			}
-		}
 	}
 	return p
 }
@@ -54,10 +57,10 @@ func (p *peer) updateConfig(config PeerConfig) {
 func (p *peer) updateFromDevice(wgPeer wgtypes.Peer) (endpointChanged bool) {
 	if wgPeer.Endpoint != nil {
 		wgEndpoint := wgPeer.Endpoint.AddrPort()
-		if p.config.Endpoint == nil || *p.config.Endpoint != wgEndpoint {
+		if p.config.Endpoint != wgEndpoint {
 			// The peer endpoint has been automatically updated on the WireGuard device which normally happens
 			// when the peer establishes a reverse connection to this machine.
-			p.config.Endpoint = &wgEndpoint
+			p.config.Endpoint = wgEndpoint
 			// Reset the endpoint change time to not attempt to rotate the endpoint and correctly calculate the status.
 			p.lastEndpointChangeTime = time.Time{}
 			endpointChanged = true
@@ -137,7 +140,7 @@ func (p *peer) calculateStatus() {
 		}
 	}
 
-	if p.status == PeerStatusDown && p.config.Endpoint == nil {
+	if p.status == PeerStatusDown && !p.config.Endpoint.IsValid() {
 		// No endpoint, so unknown.
 		p.status = PeerStatusUnknown
 	}
@@ -149,25 +152,11 @@ func (p *peer) calculateStatus() {
 
 // shouldChangeEndpoint returns the next endpoint to use and a boolean indicating if the endpoint should be changed.
 func (p *peer) shouldChangeEndpoint() (netip.AddrPort, bool) {
-	if p.config.Endpoint != nil && p.status != PeerStatusDown {
-		// Shouldn't change the endpoint if it's set and the status is 'up' or 'unknown'.
+	if len(p.config.AllEndpoints) == 0 || (p.config.Endpoint.IsValid() && p.status != PeerStatusDown) {
 		return netip.AddrPort{}, false
 	}
-	if len(p.config.AllEndpoints) == 0 {
-		// No endpoints to choose from.
-		return netip.AddrPort{}, false
-	}
-	if p.config.Endpoint == nil {
-		// No endpoint set, so choose the first one.
-		return p.config.AllEndpoints[0], true
-	}
-	if len(p.config.AllEndpoints) == 1 && p.config.Endpoint == &p.config.AllEndpoints[0] {
-		// Only one endpoint and it's the current one, can't rotate.
-		return netip.AddrPort{}, false
-	}
-
-	// The endpoint is set and the status is 'down', so rotate to the next one.
-	idx := slices.Index(p.config.AllEndpoints, *p.config.Endpoint)
-	endpoint := p.config.AllEndpoints[(idx+1)%len(p.config.AllEndpoints)]
-	return endpoint, true
+	// An unset or unadvertised endpoint starts at the first address.
+	idx := slices.Index(p.config.AllEndpoints, p.config.Endpoint)
+	next := p.config.AllEndpoints[(idx+1)%len(p.config.AllEndpoints)]
+	return next, next != p.config.Endpoint
 }

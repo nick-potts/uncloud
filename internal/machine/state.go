@@ -3,6 +3,7 @@ package machine
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -52,6 +53,35 @@ func ParseState(path string) (*State, error) {
 		return nil, fmt.Errorf("missing network configuration in state file %q", path)
 	}
 	return &state, nil
+}
+
+// networkConfig returns a snapshot for configuring the device. Older state files
+// stored full peers. Only their endpoint selections are candidates for reuse.
+func (s *State) networkConfig() network.Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cfg := *s.Network
+	if len(cfg.Peers) > 0 {
+		cfg.Preferred = make(map[string]netip.AddrPort)
+		for _, peer := range cfg.Peers {
+			if peer.Endpoint.IsValid() {
+				cfg.Preferred[peer.PublicKey.String()] = peer.Endpoint
+			}
+		}
+		cfg.Peers = nil
+	}
+	return cfg
+}
+
+func (s *State) savePreferences(preferred map[string]netip.AddrPort) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.Network.Peers) == 0 && maps.Equal(s.Network.Preferred, preferred) {
+		return nil
+	}
+	s.Network.Peers = nil
+	s.Network.Preferred = preferred
+	return s.Save()
 }
 
 // SetPath sets the file path the state can be saved to.

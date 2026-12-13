@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -35,7 +33,6 @@ func (m *Machine) runCluster(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create WireGuard network: %w", err)
 	}
-	updates := m.wgnet.WatchEndpoints()
 	if err := firewall.ConfigureIptablesChains(m.state.Network.EffectiveWireGuardPort()); err != nil {
 		return fmt.Errorf("configure iptables chains: %w", err)
 	}
@@ -46,8 +43,9 @@ func (m *Machine) runCluster(ctx context.Context) error {
 		return fmt.Errorf("ensure Docker network: %w", err)
 	}
 	close(m.networkReady)
-	if err := m.wgnet.Configure(*m.state.Network); err != nil {
-		return fmt.Errorf("configure WireGuard network: %w", err)
+	machines, changed, err := m.store.Machines()
+	if err != nil {
+		return err
 	}
 
 	group, ctx := errgroup.WithContext(ctx)
@@ -60,10 +58,32 @@ func (m *Machine) runCluster(ctx context.Context) error {
 		})
 	}
 	start("observations", m.store.Follow)
-	start("WireGuard", m.wgnet.Run)
-	// Endpoint events must drain while a directory change configures WireGuard.
-	group.Go(func() error { m.handleEndpointChanges(ctx, updates); return nil })
-	start("configure peers", m.handleMachineChanges)
+	ready := make(chan struct{})
+	start("WireGuard", func(ctx context.Context) error {
+		// Follow loads the last known profiles on its first local read. With no
+		// other members it waits for a join, so use the assignment immediately.
+		if len(machines) > 1 {
+			select {
+			case <-changed:
+				machines, changed, err = m.store.Machines()
+				if err != nil {
+					return err
+				}
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		if err := m.configurePeers(machines); err != nil {
+			return err
+		}
+		close(ready)
+		return m.runWireGuard(ctx, changed)
+	})
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		return group.Wait()
+	}
 	start("machine profile", m.runMachineSync)
 	start("containers", m.syncDockerContainers)
 	start("metrics", metrics.New(m.IP()).Run)
@@ -72,35 +92,6 @@ func (m *Machine) runCluster(ctx context.Context) error {
 	start("Caddy", ingress.Run)
 	close(m.clusterReady)
 	return group.Wait()
-}
-
-// handleEndpointChanges watches for WireGuard peer endpoint changes and persists them to the machine state.
-func (m *Machine) handleEndpointChanges(ctx context.Context, updates <-chan network.EndpointChangeEvent) {
-	for {
-		select {
-		case e, ok := <-updates:
-			if !ok {
-				return
-			}
-
-			m.state.mu.Lock()
-			for i := range m.state.Network.Peers {
-				if m.state.Network.Peers[i].PublicKey.Equal(e.PublicKey) {
-					m.state.Network.Peers[i].Endpoint = &e.Endpoint
-					break
-				}
-			}
-			if err := m.state.Save(); err != nil {
-				slog.Error("Failed to save machine state.", "err", err)
-			}
-			m.state.mu.Unlock()
-
-			slog.Debug("Preserved endpoint change in the machine state.",
-				"public_key", e.PublicKey, "endpoint", e.Endpoint)
-		case <-ctx.Done():
-			return
-		}
-	}
 }
 
 func (m *Machine) runMachineSync(ctx context.Context) error {
@@ -164,23 +155,31 @@ func (m *Machine) syncDockerContainers(ctx context.Context) error {
 	return nil
 }
 
-// handleMachineChanges reconfigures network peers from the latest directory.
-func (m *Machine) handleMachineChanges(ctx context.Context) error {
+// runWireGuard serializes directory updates and endpoint changes.
+func (m *Machine) runWireGuard(ctx context.Context, changed <-chan struct{}) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
-		machines, changed, err := m.store.Machines()
-		if err != nil {
-			return err
-		}
-		// Never tear down all peers on an empty directory.
-		if len(machines) > 0 {
-			if err := m.configurePeers(machines); err != nil {
-				slog.Error("Failed to configure peers.", "err", err)
-			}
-		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-changed:
+			machines, next, err := m.store.Machines()
+			if err != nil {
+				return err
+			}
+			changed = next
+			if err := m.configurePeers(machines); err != nil {
+				slog.Error("Failed to configure peers.", "err", err)
+			}
+		case <-ticker.C:
+			updated, err := m.wgnet.Refresh()
+			if err != nil {
+				slog.Error("Failed to refresh WireGuard peers.", "err", err)
+			}
+			if updated {
+				m.savePreferences()
+			}
 		}
 	}
 }
@@ -190,15 +189,8 @@ func (m *Machine) configurePeers(machines []*pb.MachineInfo) error {
 		return fmt.Errorf("no machines to configure peers")
 	}
 
-	m.state.mu.RLock()
-	currentPeerEndpoints := make(map[string]*netip.AddrPort, len(m.state.Network.Peers))
-	for _, p := range m.state.Network.Peers {
-		currentPeerEndpoints[p.PublicKey.String()] = p.Endpoint
-	}
-	m.state.mu.RUnlock()
-
-	// Construct the list of peers from the machine configurations ensuring that the current endpoint is preserved.
-	peers := make([]network.PeerConfig, 0, len(machines)-1)
+	cfg := m.state.networkConfig()
+	cfg.Peers = make([]network.PeerConfig, 0, len(machines)-1)
 	for _, info := range machines {
 		// Skip the current machine.
 		if info.Id == m.state.ID {
@@ -211,43 +203,24 @@ func (m *Machine) configurePeers(machines []*pb.MachineInfo) error {
 		// Ignore errors as they are already validated.
 		subnet, _ := info.Network.Subnet.ToPrefix()
 		manageIP, _ := info.Network.ManagementIp.ToAddr()
-		endpoints := make([]netip.AddrPort, len(info.Network.Endpoints))
-		for i, ep := range info.Network.Endpoints {
-			addrPort, _ := ep.ToAddrPort()
-			endpoints[i] = addrPort
-		}
-		peer := network.PeerConfig{
+		cfg.Peers = append(cfg.Peers, network.PeerConfig{
 			Subnet:       &subnet,
 			ManagementIP: manageIP,
-			AllEndpoints: endpoints,
+			AllEndpoints: endpointsToAddrPorts(info.Network.Endpoints),
 			PublicKey:    info.Network.PublicKey,
-		}
-
-		currentEndpoint := currentPeerEndpoints[peer.PublicKey.String()]
-		if currentEndpoint != nil && slices.Contains(endpoints, *currentEndpoint) {
-			peer.Endpoint = currentEndpoint
-		} else if len(endpoints) > 0 {
-			peer.Endpoint = &endpoints[0]
-		}
-
-		peers = append(peers, peer)
+		})
 	}
-
-	// Preserve the new list of peers in the machine state.
-	m.state.mu.Lock()
-	m.state.Network.Peers = peers
-	err := m.state.Save()
-	m.state.mu.Unlock()
-	if err != nil {
-		return fmt.Errorf("save machine state: %w", err)
-	}
-
-	m.state.mu.RLock()
-	defer m.state.mu.RUnlock()
-	if err = m.wgnet.Configure(*m.state.Network); err != nil {
+	if err := m.wgnet.Configure(cfg); err != nil {
 		return fmt.Errorf("configure network peers: %w", err)
 	}
+	m.savePreferences()
 	return nil
+}
+
+func (m *Machine) savePreferences() {
+	if err := m.state.savePreferences(m.wgnet.PreferredEndpoints()); err != nil {
+		slog.Error("Failed to save machine state.", "err", err)
+	}
 }
 
 func (m *Machine) cleanupCluster() error {

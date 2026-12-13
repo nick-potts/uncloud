@@ -3,15 +3,12 @@
 package network
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
-	"sync"
-	"time"
 
 	"github.com/psviderski/uncloud/internal/secret"
 	"github.com/vishvananda/netlink"
@@ -21,16 +18,11 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+// WireGuardNetwork is owned by the machine's WireGuard loop.
 type WireGuardNetwork struct {
 	link netlink.Link
 	// peers is a map of peers indexed by their public key.
 	peers map[string]*peer
-	// watchers is a list of channels that are notified when the endpoints of the peers change.
-	watchers []chan EndpointChangeEvent
-	// running indicates whether the network control loop (Run) is currently running.
-	running bool
-	// mu synchronises concurrent network configuration changes.
-	mu sync.Mutex
 }
 
 func NewWireGuardNetwork() (*WireGuardNetwork, error) {
@@ -72,9 +64,6 @@ func createOrGetLink(name string) (netlink.Link, error) {
 // Configure applies the given configuration to the WireGuard network interface.
 // It updates device and peers settings, subnet, and peer routes.
 func (n *WireGuardNetwork) Configure(config Config) error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	if err := n.configureDevice(config); err != nil {
 		return err
 	}
@@ -129,38 +118,15 @@ func (n *WireGuardNetwork) configureDevice(config Config) error {
 	if err != nil {
 		return fmt.Errorf("get WireGuard device %q: %w", n.link.Attrs().Name, err)
 	}
-	if n.peers == nil {
-		// This is the first time we configure this instance of the network. If the device has been configured earlier
-		// and the daemon restarted, attempt to reconstruct the peers from the device to avoid unnecessary endpoint
-		// rotations and connection disruptions.
-		n.peers = make(map[string]*peer, len(config.Peers))
-		wgPeers := make(map[string]*wgtypes.Peer, len(dev.Peers))
-		for i := range dev.Peers {
-			wgPeers[secret.Secret(dev.Peers[i].PublicKey[:]).String()] = &dev.Peers[i]
-		}
-		for _, pc := range config.Peers {
-			wgPeer := wgPeers[pc.PublicKey.String()]
-			n.peers[pc.PublicKey.String()] = newPeer(pc, wgPeer)
-		}
+	live := make(map[string]*wgtypes.Peer, len(dev.Peers))
+	for i := range dev.Peers {
+		p := &dev.Peers[i]
+		live[secret.Secret(p.PublicKey[:]).String()] = p
 	}
-
-	// Create or update peer structs based on the config.
-	newPeersSet := make(map[string]struct{}, len(config.Peers))
-	for _, pc := range config.Peers {
-		if p, ok := n.peers[pc.PublicKey.String()]; ok {
-			p.updateConfig(pc)
-		} else {
-			// WireGuard peers should not be configured out of band so the current WG peer is provided only
-			// for the first time configuration above.
-			n.peers[pc.PublicKey.String()] = newPeer(pc, nil)
-		}
-		newPeersSet[pc.PublicKey.String()] = struct{}{}
-	}
-	// Delete peers that are no longer in the config.
-	for k := range n.peers {
-		if _, ok := newPeersSet[k]; !ok {
-			delete(n.peers, k)
-		}
+	for i := range config.Peers {
+		pc := &config.Peers[i]
+		key := pc.PublicKey.String()
+		pc.selectEndpoint(live[key], config.Preferred[key])
 	}
 
 	wgConfig, err := config.toDeviceConfig(dev.Peers)
@@ -172,7 +138,33 @@ func (n *WireGuardNetwork) configureDevice(config Config) error {
 		return fmt.Errorf("configure WireGuard device %q: %w", n.link.Attrs().Name, err)
 	}
 
+	next := make(map[string]*peer, len(config.Peers))
+	for _, pc := range config.Peers {
+		key := pc.PublicKey.String()
+		p := n.peers[key]
+		if p == nil {
+			p = newPeer(pc, live[key])
+		} else {
+			p.updateConfig(pc)
+		}
+		next[key] = p
+	}
+	n.peers = next
 	return nil
+}
+
+// PreferredEndpoints returns only advertised selections that differ from the default.
+func (n *WireGuardNetwork) PreferredEndpoints() map[string]netip.AddrPort {
+	var preferred map[string]netip.AddrPort
+	for key, p := range n.peers {
+		if ep := p.config.Endpoint; slices.Index(p.config.AllEndpoints, ep) > 0 {
+			if preferred == nil {
+				preferred = make(map[string]netip.AddrPort)
+			}
+			preferred[key] = ep
+		}
+	}
+	return preferred
 }
 
 // updateAddresses assigns addresses to the WireGuard interface and removes old ones.
@@ -278,191 +270,69 @@ func (n *WireGuardNetwork) updatePeerRoutes(machineIP netip.Addr) error {
 	return nil
 }
 
-func (n *WireGuardNetwork) Run(ctx context.Context) error {
+// Refresh updates peer status and reports whether WireGuard learned or rotated an endpoint.
+func (n *WireGuardNetwork) Refresh() (bool, error) {
 	wg, err := wgctrl.New()
 	if err != nil {
-		return fmt.Errorf("create WireGuard client: %w", err)
-	}
-	defer wg.Close()
-
-	n.mu.Lock()
-	if n.running {
-		n.mu.Unlock()
-		return errors.New("network is already running")
-	}
-	n.running = true
-	n.mu.Unlock()
-
-	ticker := time.NewTicker(1 * time.Second)
-	for {
-		select {
-		case <-ticker.C:
-			n.mu.Lock()
-			if err = n.updatePeersFromDevice(ctx); err != nil {
-				slog.Error("Failed to update peers status from WireGuard interface.",
-					"name", n.link.Attrs().Name, "err", err)
-			}
-			if err = n.changeWireGuardEndpoints(ctx); err != nil {
-				slog.Error("Failed to update peer endpoints on WireGuard interface.",
-					"name", n.link.Attrs().Name, "err", err)
-			}
-			n.mu.Unlock()
-		case <-ctx.Done():
-			for _, ch := range n.watchers {
-				close(ch)
-			}
-
-			n.mu.Lock()
-			n.running = false
-			n.mu.Unlock()
-
-			return nil
-		}
-	}
-}
-
-// WatchEndpoints returns a channel that receives endpoint change events for the WireGuard peers.
-func (n *WireGuardNetwork) WatchEndpoints() <-chan EndpointChangeEvent {
-	ch := make(chan EndpointChangeEvent)
-	n.watchers = append(n.watchers, ch)
-	return ch
-}
-
-// updatePeersFromDevice updates the peers status from the WireGuard device peers.
-// mu lock must be held before calling this method.
-func (n *WireGuardNetwork) updatePeersFromDevice(ctx context.Context) error {
-	wg, err := wgctrl.New()
-	if err != nil {
-		return fmt.Errorf("create WireGuard client: %w", err)
+		return false, fmt.Errorf("create WireGuard client: %w", err)
 	}
 	defer wg.Close()
 
 	dev, err := wg.Device(n.link.Attrs().Name)
 	if err != nil {
-		return fmt.Errorf("get WireGuard device %q: %w", n.link.Attrs().Name, err)
+		return false, fmt.Errorf("get WireGuard device %q: %w", n.link.Attrs().Name, err)
 	}
 
-	var events []EndpointChangeEvent
+	changed := false
 	for _, wgPeer := range dev.Peers {
 		publicKey := secret.Secret(wgPeer.PublicKey[:])
-		if p, ok := n.peers[publicKey.String()]; ok {
-			endpointChanged := p.updateFromDevice(wgPeer)
-			if endpointChanged {
-				events = append(events, EndpointChangeEvent{
-					PublicKey: publicKey,
-					Endpoint:  *p.config.Endpoint,
-				})
-			}
-		} else {
-			// Assume that WG peers are not updated out of band so they should always be in sync with the config.
+		p := n.peers[publicKey.String()]
+		if p == nil {
 			slog.Warn("Found WireGuard peer that is not in the configuration.", "public_key", publicKey)
-		}
-	}
-
-	if len(events) > 0 {
-		if err = n.notifyWatchers(ctx, events); err != nil {
-			// As of October 2024, the machine is the only watcher to persist changed endpoints in the machine
-			// state which can tolerate missed events. Therefore, we can ignore the error here.
-			slog.Error("Failed to notify watchers about a peer endpoint change.", "err", err)
-		}
-	}
-	return nil
-}
-
-// changeWireGuardEndpoints rotates the endpoints of the WireGuard peers with 'down' status
-// in an attempt to find a working one.
-// mu lock must be held before calling this method.
-func (n *WireGuardNetwork) changeWireGuardEndpoints(ctx context.Context) error {
-	var wgPeerConfigs []wgtypes.PeerConfig
-	var events []EndpointChangeEvent
-	for _, p := range n.peers {
-		newEndpoint, ok := p.shouldChangeEndpoint()
-		if !ok {
 			continue
 		}
-		newConfig := p.config
-		newConfig.Endpoint = &newEndpoint
-		p.updateConfig(newConfig)
+		if p.updateFromDevice(wgPeer) {
+			changed = true
+		}
+	}
 
-		publicKey, err := wgtypes.NewKey(p.config.PublicKey)
+	var patch wgtypes.Config
+	for _, p := range n.peers {
+		endpoint, rotate := p.shouldChangeEndpoint()
+		if !rotate {
+			continue
+		}
+		key, err := wgtypes.NewKey(p.config.PublicKey)
 		if err != nil {
-			return fmt.Errorf("parse peer public key: %w", err)
+			return changed, fmt.Errorf("parse peer public key: %w", err)
 		}
-		wgPeerConfigs = append(wgPeerConfigs, wgtypes.PeerConfig{
-			PublicKey:  publicKey,
+		patch.Peers = append(patch.Peers, wgtypes.PeerConfig{
+			PublicKey:  key,
 			UpdateOnly: true,
-			Endpoint: &net.UDPAddr{
-				IP:   p.config.Endpoint.Addr().AsSlice(),
-				Port: int(p.config.Endpoint.Port()),
-			},
-		})
-
-		events = append(events, EndpointChangeEvent{
-			PublicKey: p.config.PublicKey,
-			Endpoint:  *p.config.Endpoint,
+			Endpoint:   net.UDPAddrFromAddrPort(endpoint),
 		})
 	}
-	if len(wgPeerConfigs) == 0 {
-		// No changes to the endpoints.
-		return nil
+	if len(patch.Peers) == 0 {
+		return changed, nil
 	}
-
-	wg, err := wgctrl.New()
-	if err != nil {
-		return fmt.Errorf("create WireGuard client: %w", err)
+	if err = wg.ConfigureDevice(n.link.Attrs().Name, patch); err != nil {
+		return changed, fmt.Errorf("configure WireGuard device %q with endpoint changes: %w", n.link.Attrs().Name, err)
 	}
-	defer wg.Close()
-
-	wgConfigPatch := wgtypes.Config{
-		ReplacePeers: false,
-		Peers:        wgPeerConfigs,
-	}
-	// Apply the configuration patch to the WireGuard device.
-	if err = wg.ConfigureDevice(n.link.Attrs().Name, wgConfigPatch); err != nil {
-		return fmt.Errorf("configure WireGuard device %q with endpoint changes: %w", n.link.Attrs().Name, err)
-	}
-	for _, pc := range wgPeerConfigs {
-		publicKey := secret.Secret(pc.PublicKey[:])
+	for _, pc := range patch.Peers {
+		key := secret.Secret(pc.PublicKey[:])
+		p := n.peers[key.String()]
+		cfg := p.config
+		endpoint := pc.Endpoint.AddrPort()
+		cfg.Endpoint = endpoint
+		p.updateConfig(cfg)
 		slog.Info("Changed peer endpoint on WireGuard interface.",
-			"name", n.link.Attrs().Name, "public_key", publicKey, "endpoint", pc.Endpoint,
-			"status", n.peers[publicKey.String()].status)
+			"name", n.link.Attrs().Name, "public_key", key, "endpoint", endpoint)
 	}
-
-	if err = n.notifyWatchers(ctx, events); err != nil {
-		// As of October 2024, the machine is the only watcher to persist changed endpoints in the machine
-		// state which can tolerate missed events. Therefore, we can ignore the error here.
-		slog.Error("Failed to notify watchers about a peer endpoint change.", "err", err)
-	}
-
-	return nil
-}
-
-// notifyWatchers notifies the watchers about peer endpoint changes.
-func (n *WireGuardNetwork) notifyWatchers(ctx context.Context, events []EndpointChangeEvent) error {
-	for _, ch := range n.watchers {
-		for _, e := range events {
-			select {
-			case ch <- e:
-			// Use a timeout to avoid blocking the network control loop.
-			case <-time.After(1 * time.Second):
-				return errors.New("timeout 1 second")
-			case <-ctx.Done():
-				return nil
-			}
-		}
-	}
-	return nil
+	return true, nil
 }
 
 // Cleanup deletes the WireGuard link. The network must not be running when this method is called.
 func (n *WireGuardNetwork) Cleanup() error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if n.running {
-		return errors.New("network is still running, stop it before cleanup")
-	}
-
 	// Delete the WireGuard link.
 	name := n.link.Attrs().Name
 	if err := netlink.LinkDel(n.link); err != nil {

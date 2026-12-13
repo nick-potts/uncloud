@@ -3,8 +3,8 @@
 package network
 
 import (
-	"context"
 	"errors"
+	"net/netip"
 )
 
 type WireGuardNetwork struct{}
@@ -17,11 +17,11 @@ func (n *WireGuardNetwork) Configure(config Config) error {
 	return errors.New("not implemented on darwin")
 }
 
-func (n *WireGuardNetwork) Run(ctx context.Context) error {
-	return errors.New("not implemented on darwin")
+func (n *WireGuardNetwork) Refresh() (bool, error) {
+	return false, errors.New("not implemented on darwin")
 }
 
-func (n *WireGuardNetwork) WatchEndpoints() <-chan EndpointChangeEvent {
+func (n *WireGuardNetwork) PreferredEndpoints() map[string]netip.AddrPort {
 	return nil
 }
 
