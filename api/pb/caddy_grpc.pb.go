@@ -20,15 +20,21 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Caddy_GetConfig_FullMethodName = "/api.Caddy/GetConfig"
+	Caddy_ListCertificates_FullMethodName = "/api.Caddy/ListCertificates"
+	Caddy_GetConfig_FullMethodName        = "/api.Caddy/GetConfig"
+	Caddy_DrainBackend_FullMethodName     = "/api.Caddy/DrainBackend"
 )
 
 // CaddyClient is the client API for Caddy service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type CaddyClient interface {
+	// ListCertificates returns public chains and issuer metadata from local Caddy files.
+	ListCertificates(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ListCertificatesResponse, error)
 	// GetConfig retrieves the current Caddy configuration from the machine.
 	GetConfig(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetCaddyConfigResponse, error)
+	// DrainBackend removes one upstream and verifies the replacement in live and saved configuration.
+	DrainBackend(ctx context.Context, in *DrainBackendRequest, opts ...grpc.CallOption) (*DrainBackendResponse, error)
 }
 
 type caddyClient struct {
@@ -37,6 +43,16 @@ type caddyClient struct {
 
 func NewCaddyClient(cc grpc.ClientConnInterface) CaddyClient {
 	return &caddyClient{cc}
+}
+
+func (c *caddyClient) ListCertificates(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ListCertificatesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListCertificatesResponse)
+	err := c.cc.Invoke(ctx, Caddy_ListCertificates_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *caddyClient) GetConfig(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetCaddyConfigResponse, error) {
@@ -49,12 +65,26 @@ func (c *caddyClient) GetConfig(ctx context.Context, in *emptypb.Empty, opts ...
 	return out, nil
 }
 
+func (c *caddyClient) DrainBackend(ctx context.Context, in *DrainBackendRequest, opts ...grpc.CallOption) (*DrainBackendResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DrainBackendResponse)
+	err := c.cc.Invoke(ctx, Caddy_DrainBackend_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CaddyServer is the server API for Caddy service.
 // All implementations must embed UnimplementedCaddyServer
 // for forward compatibility.
 type CaddyServer interface {
+	// ListCertificates returns public chains and issuer metadata from local Caddy files.
+	ListCertificates(context.Context, *emptypb.Empty) (*ListCertificatesResponse, error)
 	// GetConfig retrieves the current Caddy configuration from the machine.
 	GetConfig(context.Context, *emptypb.Empty) (*GetCaddyConfigResponse, error)
+	// DrainBackend removes one upstream and verifies the replacement in live and saved configuration.
+	DrainBackend(context.Context, *DrainBackendRequest) (*DrainBackendResponse, error)
 	mustEmbedUnimplementedCaddyServer()
 }
 
@@ -65,8 +95,14 @@ type CaddyServer interface {
 // pointer dereference when methods are called.
 type UnimplementedCaddyServer struct{}
 
+func (UnimplementedCaddyServer) ListCertificates(context.Context, *emptypb.Empty) (*ListCertificatesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListCertificates not implemented")
+}
 func (UnimplementedCaddyServer) GetConfig(context.Context, *emptypb.Empty) (*GetCaddyConfigResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetConfig not implemented")
+}
+func (UnimplementedCaddyServer) DrainBackend(context.Context, *DrainBackendRequest) (*DrainBackendResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DrainBackend not implemented")
 }
 func (UnimplementedCaddyServer) mustEmbedUnimplementedCaddyServer() {}
 func (UnimplementedCaddyServer) testEmbeddedByValue()               {}
@@ -89,6 +125,24 @@ func RegisterCaddyServer(s grpc.ServiceRegistrar, srv CaddyServer) {
 	s.RegisterService(&Caddy_ServiceDesc, srv)
 }
 
+func _Caddy_ListCertificates_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CaddyServer).ListCertificates(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Caddy_ListCertificates_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CaddyServer).ListCertificates(ctx, req.(*emptypb.Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Caddy_GetConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(emptypb.Empty)
 	if err := dec(in); err != nil {
@@ -107,6 +161,24 @@ func _Caddy_GetConfig_Handler(srv interface{}, ctx context.Context, dec func(int
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Caddy_DrainBackend_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DrainBackendRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CaddyServer).DrainBackend(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Caddy_DrainBackend_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CaddyServer).DrainBackend(ctx, req.(*DrainBackendRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Caddy_ServiceDesc is the grpc.ServiceDesc for Caddy service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -115,8 +187,16 @@ var Caddy_ServiceDesc = grpc.ServiceDesc{
 	HandlerType: (*CaddyServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
+			MethodName: "ListCertificates",
+			Handler:    _Caddy_ListCertificates_Handler,
+		},
+		{
 			MethodName: "GetConfig",
 			Handler:    _Caddy_GetConfig_Handler,
+		},
+		{
+			MethodName: "DrainBackend",
+			Handler:    _Caddy_DrainBackend_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
