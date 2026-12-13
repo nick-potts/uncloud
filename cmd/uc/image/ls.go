@@ -108,21 +108,21 @@ func list(ctx context.Context, uncli *cli.CLI, opts listOptions) error {
 	var rows []imageRow
 
 	for _, machineImages := range clusterImages {
-		if err := machineImages.Metadata.Err(); err != nil {
+		if err := machineImages.Err; err != nil {
 			tui.PrintWarning(fmt.Sprintf("failed to list images on machine '%s': %s",
-				machineImages.Metadata.MachineName, err))
+				machineImages.Machine.Name, err))
 			continue
 		}
 
 		// Get machine name for better readability.
-		machineName := machineImages.Metadata.MachineName
+		machineName := machineImages.Machine.Name
 
 		store := "docker"
-		if machineImages.ContainerdStore {
+		if machineImages.Value.ContainerdStore {
 			store = "containerd"
 		}
 
-		rows = append(rows, imageRows(machineImages.Images, machineName, store)...)
+		rows = append(rows, imageRows(machineImages.Value.Images, machineName, store)...)
 	}
 
 	if len(rows) == 0 {

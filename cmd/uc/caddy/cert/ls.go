@@ -17,7 +17,6 @@ import (
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/completion"
 	"github.com/psviderski/uncloud/internal/cli/tui"
-	"github.com/psviderski/uncloud/internal/version"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client"
 	"github.com/spf13/cobra"
@@ -33,16 +32,10 @@ func NewListCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
-		Short:   "List certificates in cluster storage for Caddy.",
-		Long: `List certificates stored in the Uncloud cluster storage for Caddy.
-
-Caddy uses cluster storage by default. Certificates don't appear here if Caddy uses local storage,
-for example, if it runs with a custom global config without 'storage uncloud' or was deployed with
-uc v0.21.0 or earlier and not upgraded.
-
-This inventory does not check whether Caddy currently serves or trusts a certificate.
-
-See ` + version.DocsURL + `/concepts/ingress/cluster-storage-for-caddy for details.`,
+		Short:   "List certificates in local Caddy storage.",
+		Long: `List local certificates and copies received from other Caddy machines.
+The list can include older certificates. Custom storage locations are excluded.
+This does not check whether Caddy serves or trusts a certificate.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
@@ -121,7 +114,7 @@ func printCertificates(out io.Writer, certs []api.IssuedCertificate, output stri
 	}
 
 	if len(items) == 0 {
-		_, err := fmt.Fprintln(out, "No Caddy certificates found in cluster storage.")
+		_, err := fmt.Fprintln(out, "No Caddy certificates found in local storage.")
 		return err
 	}
 

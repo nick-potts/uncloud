@@ -68,7 +68,7 @@ func TestCheckImageRemovalConflicts(t *testing.T) {
 					State:   state,
 				}}, nil).Once()
 
-				service := NewService(cli, nil)
+				service := NewService(cli, t.TempDir())
 				err := service.checkImageRemovalConflicts(context.Background(), tt.requested)
 
 				if tt.blocked {
@@ -99,7 +99,7 @@ func TestCheckImageRemovalConflicts_PropagatesLookupErrors(t *testing.T) {
 		lookupErr := errdefs.ErrNotFound.WithMessage("no such image")
 		cli.EXPECT().ImageInspect(mock.Anything, "myapp:old").Return(image.InspectResponse{}, lookupErr).Once()
 
-		service := NewService(cli, nil)
+		service := NewService(cli, t.TempDir())
 		require.ErrorIs(t, service.checkImageRemovalConflicts(context.Background(), "myapp:old"), lookupErr)
 	})
 
@@ -109,7 +109,7 @@ func TestCheckImageRemovalConflicts_PropagatesLookupErrors(t *testing.T) {
 		cli.EXPECT().ImageInspect(mock.Anything, "myapp:old").Return(image.InspectResponse{ID: imageID}, nil).Once()
 		cli.EXPECT().ContainerList(mock.Anything, mock.Anything).Return(nil, lookupErr).Once()
 
-		service := NewService(cli, nil)
+		service := NewService(cli, t.TempDir())
 		err := service.checkImageRemovalConflicts(context.Background(), "myapp:old")
 
 		require.ErrorIs(t, err, lookupErr)
@@ -125,7 +125,7 @@ func TestServiceRemoveImage_RejectsUsedNameBeforeDeletion(t *testing.T) {
 		ID: "container-id", ImageID: imageID, Image: "myapp:current", State: container.StateRunning,
 	}}, nil).Once()
 
-	service := NewService(cli, nil)
+	service := NewService(cli, t.TempDir())
 	// ImageRemove has no expectation: any deletion call would fail this test.
 	results, err := service.RemoveImage(context.Background(), "myapp:current", image.RemoveOptions{Force: true})
 
@@ -162,7 +162,7 @@ func TestServiceRemoveImage_DelegatesToDocker(t *testing.T) {
 			}}, nil).Once()
 			cli.EXPECT().ImageRemove(mock.Anything, "myapp:old", tt.opts).Return(tt.results, tt.err).Once()
 
-			service := NewService(cli, nil)
+			service := NewService(cli, t.TempDir())
 			results, err := service.RemoveImage(context.Background(), "myapp:old", tt.opts)
 			if tt.err != nil {
 				require.ErrorIs(t, err, tt.err)

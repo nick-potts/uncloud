@@ -2,19 +2,36 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	composecli "github.com/compose-spec/compose-go/v2/cli"
+	"github.com/compose-spec/compose-go/v2/types"
+	composeapi "github.com/docker/compose/v2/pkg/api"
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/completion"
 	"github.com/psviderski/uncloud/pkg/client/compose"
 	"github.com/spf13/cobra"
 )
 
+type composeOptions struct {
+	composeapi.BuildOptions
+	files, profiles, buildArgs []string
+}
+
+func (opts *composeOptions) flags(cmd *cobra.Command, pull string) {
+	flags := cmd.Flags()
+	flags.StringArrayVar(&opts.buildArgs, "build-arg", nil, "Set a build-time variable. Repeat --build-arg VAR=VALUE for each variable.")
+	flags.StringSliceVarP(&opts.files, "file", "f", nil, "One or more Compose files. (default compose.yaml)")
+	flags.StringSliceVarP(&opts.profiles, "profile", "p", nil, "One or more Compose profiles to enable.")
+	flags.BoolVar(&opts.NoCache, "no-cache", false, "Do not use cache when building images.")
+	flags.BoolVar(&opts.Pull, pull, false, "Always attempt to pull newer versions of base images before building.")
+}
+
 type buildOptions struct {
-	cli.BuildServicesOptions
-	files    []string
-	profiles []string
+	composeOptions
+	pushCluster bool
+	machines    []string
 }
 
 // NewBuildCommand creates a new command to build images for services from a Compose file.
@@ -56,28 +73,18 @@ to cluster machines or --push-registry to upload them to external registries.`,
 		},
 	}
 
-	cmd.Flags().StringArrayVar(&opts.BuildArgs, "build-arg", nil,
-		"Set a build-time variable for services. Used in Dockerfiles that declare the variable with ARG.\n"+
-			"Can be specified multiple times. Format: --build-arg VAR=VALUE")
+	opts.flags(cmd, "pull")
 	cmd.Flags().BoolVar(&opts.Check, "check", false,
 		"Check the build configuration for services without building them.")
 	cmd.Flags().BoolVar(&opts.Deps, "deps", false,
 		"Also build services declared as dependencies of the selected services.")
-	cmd.Flags().StringSliceVarP(&opts.files, "file", "f", nil,
-		"One or more Compose files to build. (default compose.yaml)")
-	cmd.Flags().StringSliceVarP(&opts.Machines, "machine", "m", nil,
+	cmd.Flags().StringSliceVarP(&opts.machines, "machine", "m", nil,
 		"Machine names or IDs to push the built images to (requires --push).\n"+
 			"Can be specified multiple times or as a comma-separated list. (default is all machines or x-machines)")
-	cmd.Flags().BoolVar(&opts.NoCache, "no-cache", false,
-		"Do not use cache when building images.")
-	cmd.Flags().StringSliceVarP(&opts.profiles, "profile", "p", nil,
-		"One or more Compose profiles to enable.")
-	cmd.Flags().BoolVar(&opts.Pull, "pull", false,
-		"Always attempt to pull newer versions of base images before building.")
-	cmd.Flags().BoolVar(&opts.PushCluster, "push", false,
+	cmd.Flags().BoolVar(&opts.pushCluster, "push", false,
 		"Upload the built images to cluster machines after building.\n"+
 			"Use --machine to specify which machines. (default is all machines)")
-	cmd.Flags().BoolVar(&opts.PushRegistry, "push-registry", false,
+	cmd.Flags().BoolVar(&opts.Push, "push-registry", false,
 		"Upload the built images to external registries (e.g., Docker Hub) after building.")
 
 	completion.MachinesFlag(cmd)
@@ -88,16 +95,9 @@ to cluster machines or --push-registry to upload them to external registries.`,
 // runBuild parses the Compose file(s) and builds the images for selected services.
 func runBuild(ctx context.Context, uncli *cli.CLI, opts buildOptions) error {
 	// Validate push flags.
-	if opts.PushCluster && opts.PushRegistry {
+	if opts.pushCluster && opts.Push {
 		return fmt.Errorf("cannot specify both --push and --push-registry: choose one push target")
 	}
-
-	machines := cli.ExpandCommaSeparatedValues(opts.Machines)
-	// Special handling for an explicit "all" keyword to push to all machines.
-	if len(machines) == 1 && machines[0] == "all" {
-		machines = nil
-	}
-	opts.Machines = machines
 
 	project, err := compose.LoadProject(ctx, opts.files, composecli.WithDefaultProfiles(opts.profiles...))
 	if err != nil {
@@ -115,5 +115,29 @@ func runBuild(ctx context.Context, uncli *cli.CLI, opts buildOptions) error {
 		return nil
 	}
 
-	return uncli.BuildServices(ctx, project, opts.BuildServicesOptions)
+	opts.Args = types.NewMappingWithEquals(opts.buildArgs)
+	if err := cli.BuildServices(ctx, project, opts.BuildOptions); err != nil || !opts.pushCluster {
+		return err
+	}
+
+	cluster, err := uncli.ConnectCluster(ctx)
+	if err != nil {
+		return fmt.Errorf("connect to cluster: %w", err)
+	}
+	defer cluster.Close()
+
+	machines := cli.ExpandCommaSeparatedValues(opts.machines)
+	var errs []error
+	for _, s := range servicesToBuild {
+		targets := machines
+		if len(machines) == 0 {
+			targets, _ = s.Extensions[compose.MachinesExtensionKey].(compose.MachinesSource)
+		} else if len(machines) == 1 && machines[0] == "all" {
+			targets = nil
+		}
+		if err := uncli.PushBuiltImage(ctx, cluster, s, targets); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

@@ -11,16 +11,18 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/psviderski/uncloud/api/pb"
+	"github.com/psviderski/uncloud/pkg/api"
 )
 
 // Server implements the gRPC Caddy service.
 type Server struct {
 	pb.UnimplementedCaddyServer
-	service *Service
+	service    *Service
+	localCaddy func(context.Context) ([]api.ServiceContainer, error)
 }
 
-func NewServer(service *Service) *Server {
-	return &Server{service: service}
+func NewServer(service *Service, localCaddy func(context.Context) ([]api.ServiceContainer, error)) *Server {
+	return &Server{service: service, localCaddy: localCaddy}
 }
 
 // GetConfig retrieves the saved Caddy configuration and the latest reconciliation error from the machine.
