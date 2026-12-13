@@ -2,6 +2,7 @@ package hub
 
 import (
 	"fmt"
+
 	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/spf13/cobra"
@@ -18,8 +19,9 @@ func NewRootCommand() *cobra.Command {
 
 func run(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
-	dir, entry := ctx.Value("cli").(*cli.CLI).Waypost()
-	if dir == "" || entry == "" {
+	uncli := ctx.Value("cli").(*cli.CLI)
+	dir, _ := uncli.Waypost()
+	if dir == "" {
 		return fmt.Errorf("select a Waypost network")
 	}
 	var invitation []byte
@@ -43,7 +45,7 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	visit, err := waypost.Visit(ctx, dir, entry)
+	visit, err := uncli.ConnectCluster(ctx)
 	if err != nil {
 		return fmt.Errorf("updated the invitation locally. Visit a reachable machine to distribute it: %w", err)
 	}
