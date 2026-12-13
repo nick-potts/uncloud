@@ -2,7 +2,6 @@ package dns
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -13,6 +12,7 @@ import (
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/machine/network"
 	"github.com/psviderski/uncloud/internal/machine/store"
+	"github.com/psviderski/uncloud/pkg/api"
 )
 
 // ClusterResolver implements Resolver by tracking containers in the cluster and resolving service names
@@ -41,88 +41,56 @@ func NewClusterResolver(store *store.Store) *ClusterResolver {
 
 // Run starts watching for container changes and updates DNS records accordingly.
 func (r *ClusterResolver) Run(ctx context.Context) error {
-	containers, changes, err := r.store.SubscribeContainers(ctx)
-	if err != nil {
-		return fmt.Errorf("subscribe to container changes: %w", err)
-	}
-	r.log.Info("Subscribed to container changes in the cluster to keep DNS records updated.")
-
-	// TODO: implement machine membership check using Corrossion Admin client to filter available containers.
-	r.updateServiceIPs(containers)
-
-	machines, mchanges, err := r.store.SubscribeMachines(ctx)
-	if err != nil {
-		return fmt.Errorf("subscribe to machine changes: %w", err)
-	}
-	r.log.Info("Subscribed to machine changes in the clsuter to keep machine DNS records updated.")
-	r.updateMachineIPs(machines)
-
 	for {
+		containers, changed, err := r.store.Containers()
+		if err != nil {
+			return err
+		}
+		machines, dirChanged, err := r.store.Machines()
+		if err != nil {
+			return err
+		}
+		r.updateServiceIPs(containers)
+		r.updateMachineIPs(machines)
 		select {
-		case _, ok := <-changes:
-			if !ok {
-				return fmt.Errorf("subscription to container changes in cluster store failed")
-			}
-			r.log.Debug("Cluster containers changed, updating DNS records.")
-
-			containers, err = r.store.ListContainers(ctx, store.ListOptions{})
-			if err != nil {
-				r.log.Error("Failed to list containers.", "err", err)
-				continue
-			}
-			// TODO: implement machine membership check using Corrossion Admin client to filter available containers.
-			r.updateServiceIPs(containers)
-
-		case _, ok := <-mchanges:
-			if !ok {
-				return fmt.Errorf("machine subscription failed")
-			}
-			r.log.Debug("Cluster machines changed, updating DNS records.")
-
-			machines, err := r.store.ListMachines(ctx)
-			if err != nil {
-				r.log.Error("Failed to list machines.", "err", err)
-				continue
-			}
-			r.updateMachineIPs(machines)
-
 		case <-ctx.Done():
 			return nil
+		case <-changed:
+		case <-dirChanged:
 		}
 	}
 }
 
 // updateServiceIPs processes container records and updates the serviceIPs map.
-func (r *ClusterResolver) updateServiceIPs(containers []store.ContainerRecord) {
+func (r *ClusterResolver) updateServiceIPs(containers []api.Replica) {
 	newServiceIPs := make(map[string][]netip.Addr, len(r.serviceIPs))
 
 	containersCount := 0
-	for _, record := range containers {
-		if record.Container.IsHook() {
+	for _, ctr := range containers {
+		if ctr.Hook {
 			continue
 		}
-		if !record.Container.Healthy() {
+		if !ctr.Healthy {
 			continue
 		}
 
-		ip := record.Container.UncloudNetworkIP()
+		ip := ctr.IP
 		if !ip.IsValid() {
 			// Container is not connected to the uncloud Docker network (could be host network).
 			continue
 		}
 
-		ctr := record.Container
-		if ctr.ServiceID() == "" || ctr.ServiceName() == "" {
+		if ctr.ServiceID == "" || ctr.ServiceName == "" {
 			// Container is not part of a service, skip it.
 			continue
 		}
 
-		newServiceIPs[ctr.ServiceName()] = append(newServiceIPs[ctr.ServiceName()], ip)
+		newServiceIPs[ctr.ServiceName] = append(newServiceIPs[ctr.ServiceName], ip)
 		// Also add the service ID as a valid lookup.
-		newServiceIPs[ctr.ServiceID()] = append(newServiceIPs[ctr.ServiceID()], ip)
+		newServiceIPs[ctr.ServiceID] = append(newServiceIPs[ctr.ServiceID], ip)
 
 		// Add <machine-id>.m.<service-name> as a lookup
-		serviceNameWithMachineID := record.MachineID + ".m." + ctr.ServiceName()
+		serviceNameWithMachineID := ctr.MachineID + ".m." + ctr.ServiceName
 		newServiceIPs[serviceNameWithMachineID] = append(newServiceIPs[serviceNameWithMachineID], ip)
 
 		containersCount++
