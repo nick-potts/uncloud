@@ -156,7 +156,7 @@ Waiting for the machine to be ready...
 Reserved cluster domain: sh8hsb.uncld.dev
 [+] Deploying service caddy 2/2
  ✔ Container caddy-d7uk on machine-dc3c     Running                                           11.1s
-   ✔ Image ghcr.io/unlabs-dev/caddy-uncloud:0.1.3 on machine-dc3c     Pulled                   3.7s
+   ✔ Image caddy:2.11.9-alpine on machine-dc3c     Pulled                   3.7s
 
 Updating cluster domain records in Uncloud DNS to point to machines running caddy service...
 [+] Verifying internet access to caddy service 1/1
@@ -217,7 +217,7 @@ uc ls
 
 ```
 NAME         MODE         REPLICAS   IMAGE                                    ENDPOINTS
-caddy        global       1          ghcr.io/unlabs-dev/caddy-uncloud:0.1.3
+caddy        global       1          caddy:2.11.9-alpine
 excalidraw   replicated   1          excalidraw/excalidraw:latest             https://excalidraw.sh8hsb.uncld.dev → :80
 ```
 
@@ -404,21 +404,9 @@ removed '/etc/systemd/system/uncloud.socket'
 ⏳ Removing binaries...
 removed '/usr/local/bin/uncloudd'
 ✓ Binaries removed.
-⏳ Removing uncloudd-managed corrosion Docker container...
-uncloud-corrosion
-✓ uncloud-corrosion container removed.
 ⏳ Removing data and run directories...
 removed '/var/lib/uncloud/machine.db-shm'
 removed '/var/lib/uncloud/machine.db'
-removed '/var/lib/uncloud/corrosion/store.db'
-removed '/var/lib/uncloud/corrosion/subscriptions/754e24df40f8476389cf6dbfa7b542c8/sub.sqlite'
-removed directory '/var/lib/uncloud/corrosion/subscriptions/754e24df40f8476389cf6dbfa7b542c8'
-removed '/var/lib/uncloud/corrosion/subscriptions/125e6ada8eec4f3cad192e1890db55c2/sub.sqlite'
-removed directory '/var/lib/uncloud/corrosion/subscriptions/125e6ada8eec4f3cad192e1890db55c2'
-removed directory '/var/lib/uncloud/corrosion/subscriptions'
-removed '/var/lib/uncloud/corrosion/config.toml'
-removed '/var/lib/uncloud/corrosion/schema.sql'
-removed directory '/var/lib/uncloud/corrosion'
 removed '/var/lib/uncloud/machine.json'
 removed '/var/lib/uncloud/caddy/caddy.json'
 removed '/var/lib/uncloud/caddy/caddy/autosave.json'
@@ -450,8 +438,6 @@ removed '/var/lib/uncloud/machine.db-wal'
 removed directory '/var/lib/uncloud'
 removed '/run/uncloud/caddy/admin.sock'
 removed directory '/run/uncloud/caddy'
-removed '/run/uncloud/corrosion/admin.sock'
-removed directory '/run/uncloud/corrosion'
 removed directory '/run/uncloud'
 ✓ Data and run directories removed.
 ⏳ Removing Linux user and group...

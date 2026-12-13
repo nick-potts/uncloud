@@ -110,7 +110,7 @@ uc --connect root@203.0.113.1 ls
 # System 'ssh' command (explicit scheme, same as above)
 uc --connect ssh://root@203.0.113.1 ls
 
-# Go's built-in SSH library (no SSH config support, useful when the system ssh is not available)
+# Legacy alias for the system ssh command
 uc --connect ssh+go://root@203.0.113.1 ls
 
 # Direct connection to the Uncloud API over TCP (for advanced users with custom setups)

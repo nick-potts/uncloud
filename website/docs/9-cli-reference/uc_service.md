@@ -23,7 +23,7 @@ Manage services in the cluster.
 * [uc service exec](uc_service_exec.md)	 - Execute a command in a running service container.
 * [uc service inspect](uc_service_inspect.md)	 - Display detailed information on a service.
 * [uc service logs](uc_service_logs.md)	 - View service logs.
-* [uc service ls](uc_service_ls.md)	 - List services.
+* [uc service ls](uc_service_ls.md)	 - List services from this machine’s last-known inventory.
 * [uc service rm](uc_service_rm.md)	 - Remove one or more services.
 * [uc service run](uc_service_run.md)	 - Run a service.
 * [uc service scale](uc_service_scale.md)	 - Scale a replicated service by changing the number of replicas.

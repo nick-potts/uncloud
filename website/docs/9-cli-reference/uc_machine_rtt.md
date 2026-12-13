@@ -6,10 +6,7 @@ Show round-trip times between machines.
 
 Show round-trip times between machines.
 
-Round-trip time statistics are collected from the Corrosion gossip protocol
-and represent the median of recent RTT samples between each pair of machines
-in the cluster. The values shown include the median RTT and standard deviation
-for each machine-to-machine connection.
+Show the current estimate for each connected Iroh path.
 
 ```
 uc machine rtt [flags]

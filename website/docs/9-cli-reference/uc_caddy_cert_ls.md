@@ -1,18 +1,12 @@
 # uc caddy cert ls
 
-List certificates in cluster storage for Caddy.
+List certificates in local Caddy storage.
 
 ## Synopsis
 
-List certificates stored in the Uncloud cluster storage for Caddy.
-
-Caddy uses cluster storage by default. Certificates don't appear here if Caddy uses local storage,
-for example, if it runs with a custom global config without 'storage uncloud' or was deployed with
-uc v0.21.0 or earlier and not upgraded.
-
-This inventory does not check whether Caddy currently serves or trusts a certificate.
-
-See https://uncloud.run/docs/concepts/ingress/cluster-storage-for-caddy for details.
+List local certificates and copies received from other Caddy machines.
+The list can include older certificates. Custom storage locations are excluded.
+This does not check whether Caddy serves or trusts a certificate.
 
 ```
 uc caddy cert ls [flags]
@@ -37,5 +31,5 @@ uc caddy cert ls [flags]
 
 ## See also
 
-* [uc caddy cert](uc_caddy_cert.md)	 - Inspect certificates in cluster storage for Caddy.
+* [uc caddy cert](uc_caddy_cert.md)	 - Inspect certificates in local Caddy storage.
 

@@ -4,7 +4,8 @@ Upload a local Docker image to the cluster.
 
 ## Synopsis
 
-Upload a local Docker image to the cluster transferring only the missing layers.
+Save a local Docker image once. Reuse blobs on each target when Docker supports it.
+If a thin load fails, retry with the full archive.
 The image is uploaded to all cluster machines (default) or the specified machine(s).
 
 ```
