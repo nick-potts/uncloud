@@ -40,9 +40,10 @@ func NewDeployCommand() *cobra.Command {
 		Long: `Deploy or upgrade Caddy reverse proxy across all machines in the cluster.
 A rolling update is performed when updating existing containers to minimise disruption.
 
-By default, each machine uses stock Caddy and keeps its certificates under caddy/caddy in its own daemon data directory.
-Each host issues and renews independently. Check issuer limits before adding hosts.
-This command cannot migrate 'storage uncloud'.
+By default, the selected machines share certificates and private keys for published HTTPS ports.
+Each hostname has a preferred issuer. Other machines can renew if the issuer goes away.
+Use --machine to limit key access. A custom storage directive disables sharing.
+Migrate 'storage uncloud' before deploying on fresh hosts.
 
 Values set with --image, --caddyfile, and --machine are kept for later deployments. Pass an empty value to reset
 a flag to its default.
@@ -82,7 +83,7 @@ from a Compose file or an older version of uc, the deployment replaces its confi
 
 	cmd.Flags().StringVar(&opts.caddyfile, "caddyfile", "",
 		"Path to a custom global Caddy config (Caddyfile) that will be prepended to the auto-generated Caddy config.\n"+
-			"An empty value resets it to local certificate storage.\n"+
+			"An empty value restores the default global config.\n"+
 			"(default is the current custom config or the default config)")
 	cmd.Flags().StringVar(&opts.image, "image", "",
 		"Caddy Docker image to deploy. It must include curl and start Caddy with /etc/caddy/Caddyfile.\n"+

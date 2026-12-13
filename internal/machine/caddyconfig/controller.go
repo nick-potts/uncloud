@@ -5,16 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/fs"
 	"github.com/psviderski/uncloud/internal/machine/store"
 	"github.com/psviderski/uncloud/pkg/api"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -40,6 +43,8 @@ type Controller struct {
 	generator     *CaddyfileGenerator
 	client        *CaddyAdminClient
 	store         *store.Store
+	certs         *exchange
+	lastTLS       map[string]siteTLS
 	log           *slog.Logger
 	// Tests use their own group so they can exercise real file publication without the daemon's uncloud group.
 	fileGroup      string
@@ -51,7 +56,7 @@ type Controller struct {
 	lastSavedBody  string
 }
 
-func NewController(machineID string, service *Service, adminSock string, store *store.Store) (*Controller, error) {
+func NewController(machineID string, service *Service, adminSock string, store *store.Store, node *waypost.Node) (*Controller, error) {
 	configDir := service.configDir
 	if err := os.MkdirAll(configDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create directory for Caddy configuration '%s': %w", configDir, err)
@@ -70,6 +75,7 @@ func NewController(machineID string, service *Service, adminSock string, store *
 		service:       service,
 		client:        client,
 		store:         store,
+		certs:         &exchange{local: machineID, store: store, node: node},
 		log:           log,
 		fileGroup:     CaddyGroup,
 	}, nil
@@ -79,6 +85,13 @@ func NewController(machineID string, service *Service, adminSock string, store *
 // but repeated retry failures are logged only during the periodic check.
 // The periodic check also covers missed events and outstanding failures after the daemon restarts.
 func (c *Controller) Run(ctx context.Context) error {
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error { return c.certs.serve(ctx) })
+	group.Go(func() error { return c.run(ctx) })
+	return group.Wait()
+}
+
+func (c *Controller) run(ctx context.Context) error {
 	// Default the machine name to the machine ID so the Caddyfile header still carries a stable identifier if
 	// the store lookup fails.
 	machineName := c.machineID
@@ -110,6 +123,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			return err
 		}
 		err = c.generateAndLoadCaddyfile(ctx, containers)
+		pending := c.certs.pending
 		c.service.reconcile.Unlock()
 		c.service.setReconciliationResult(err)
 		var retry <-chan time.Time
@@ -118,6 +132,8 @@ func (c *Controller) Run(ctx context.Context) error {
 				c.log.Error("Failed to reconcile Caddy configuration, will retry.", "err", err)
 			}
 			retry = time.After(time.Second)
+		} else if pending {
+			retry = time.After(2 * time.Second)
 		}
 		logFailure = true
 		select {
@@ -165,8 +181,13 @@ func (c *Controller) generateAndLoadCaddyfile(ctx context.Context, containers []
 
 func (c *Controller) reconcile(ctx context.Context, containers []api.Replica, drain *pb.DrainBackendRequest) error {
 	caddyCtr := selectLocalCaddyContainer(containers, c.machineID)
+	if c.certs != nil && (caddyCtr == nil || !caddyCtr.ShareCertificates) {
+		c.generator.sites = nil
+		if err := c.certs.withdraw(ctx); err != nil {
+			return err
+		}
+	}
 	if caddyCtr == nil {
-		// Caddy is not running locally which means there is no reliable source for the global config, skipping.
 		return nil
 	}
 
@@ -192,6 +213,24 @@ func (c *Controller) reconcile(ctx context.Context, containers []api.Replica, dr
 		}
 	}
 	healthyCtrs, omitted := omitDrained(healthyCtrs, string(saved), drain)
+	if c.certs != nil && caddyCtr.ShareCertificates {
+		sites, err := c.certs.reconcile(ctx, c.service.configDir, healthyCtrs, time.Now())
+		if err != nil {
+			return fmt.Errorf("reconcile HTTPS certificates: %w", err)
+		}
+		c.generator.sites = sites
+		if drain != nil {
+			ports, err := api.ParseServicePorts(drain.ReplacementPorts)
+			if err != nil {
+				return err
+			}
+			for _, p := range ports {
+				if p.Protocol == api.ProtocolHTTPS && sites[p.Hostname].Wait {
+					return fmt.Errorf("waiting for an HTTPS certificate for %s", p.Hostname)
+				}
+			}
+		}
+	}
 
 	if !caddyCtr.Running || !c.client.IsAvailable() {
 		if haveSaved && !isBootstrapCaddyfile(string(saved)) {
@@ -222,6 +261,7 @@ func (c *Controller) reconcile(ctx context.Context, containers []api.Replica, dr
 		c.lastCaddyCtrID == caddyCtr.ID &&
 		c.lastStartedAt == caddyCtr.StartedAt &&
 		c.lastGlobal == caddyCtr.Caddy &&
+		maps.Equal(c.generator.sites, c.lastTLS) &&
 		slices.Equal(peers, c.lastPeers) &&
 		slices.Equal(healthyCtrs, c.lastBackends) {
 		// No changes to the inputs that affect the generated Caddyfile, so no reload is needed.
@@ -266,6 +306,7 @@ func (c *Controller) reconcile(ctx context.Context, containers []api.Replica, dr
 	}
 	c.lastBackends = healthyCtrs
 	c.lastPeers = peers
+	c.lastTLS = c.generator.sites
 	c.lastCaddyCtrID = caddyCtr.ID
 	c.lastStartedAt = caddyCtr.StartedAt
 	c.lastGlobal = caddyCtr.Caddy

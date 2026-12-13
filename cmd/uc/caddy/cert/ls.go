@@ -33,8 +33,8 @@ func NewListCommand() *cobra.Command {
 		Use:     "ls",
 		Aliases: []string{"list"},
 		Short:   "List certificates in local Caddy storage.",
-		Long: `List certificates in the selected machine's default Caddy data directory.
-Other hosts and custom storage locations have separate inventories.
+		Long: `List local certificates and copies received from other Caddy machines.
+The list can include older certificates. Custom storage locations are excluded.
 This does not check whether Caddy serves or trusts a certificate.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

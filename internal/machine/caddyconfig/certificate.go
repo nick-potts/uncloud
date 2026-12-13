@@ -1,8 +1,11 @@
 package caddyconfig
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,7 +21,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-// ListCertificates reads public chains and metadata from Caddy's default /data/caddy directory.
+// ListCertificates reports the public chains held locally, including copies from other ingresses.
 func (s *Server) ListCertificates(ctx context.Context, _ *emptypb.Empty) (*pb.ListCertificatesResponse, error) {
 	config, _, err := s.service.Caddyfile()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -34,35 +37,71 @@ func (s *Server) ListCertificates(ctx context.Context, _ *emptypb.Empty) (*pb.Li
 	}
 	defer root.Close()
 
-	const dir = "caddy/certificates"
-	err = fs.WalkDir(root.FS(), dir, func(key string, entry fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			if key == dir && errors.Is(err, fs.ErrNotExist) {
+	for _, dir := range []string{"caddy/certificates", sharedDir} {
+		err = fs.WalkDir(root.FS(), dir, func(key string, entry fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				if key == dir && errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if !entry.Type().IsRegular() {
 				return nil
 			}
-			return err
-		}
-		if !entry.Type().IsRegular() || !isCertificateKey(strings.TrimPrefix(key, "caddy/")) {
+			var cert *pb.IssuedCertificate
+			if dir == sharedDir {
+				name, file, ok := strings.Cut(strings.TrimPrefix(key, sharedDir+"/"), "/")
+				if !ok || certificateName(name) == "" || strings.Contains(file, "/") || !strings.HasSuffix(file, ".pem") {
+					return nil
+				}
+				cert = &pb.IssuedCertificate{San: name}
+				cert.Chain, err = publicChain(root, key)
+			} else if isCertificateKey(strings.TrimPrefix(key, "caddy/")) {
+				cert, err = loadIssuedCertificate(root, key)
+			} else {
+				return nil
+			}
+			if err != nil {
+				slog.Warn("Failed to load issued certificate from Caddy storage.", "key", key, "err", err)
+				return nil
+			}
+			resp.Certificates = append(resp.Certificates, cert)
 			return nil
-		}
-		cert, err := loadIssuedCertificate(root, key)
+		})
 		if err != nil {
-			slog.Warn("Failed to load issued certificate from Caddy storage.", "key", key, "err", err)
-			return nil
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			return nil, status.Errorf(codes.Internal, "list Caddy certificates: %v", err)
 		}
-		resp.Certificates = append(resp.Certificates, cert)
-		return nil
-	})
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, status.FromContextError(ctx.Err()).Err()
-		}
-		return nil, status.Errorf(codes.Internal, "list Caddy certificates: %v", err)
 	}
 	return resp, nil
+}
+
+// A peer PEM also holds a private key. Build the response from decoded
+// public certificates so the original bytes never cross the read API.
+func publicChain(root *os.Root, path string) ([]byte, error) {
+	data, err := readCertificateFile(root, path)
+	if err != nil {
+		return nil, err
+	}
+	var chain bytes.Buffer
+	for block, rest := pem.Decode(data); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, err
+		}
+		pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes})
+	}
+	if chain.Len() == 0 {
+		return nil, errors.New("empty certificate chain")
+	}
+	return chain.Bytes(), nil
 }
 
 // isCertificateKey recognizes CertMagic's certificates/<issuer>/<name>/<name>.crt layout.
@@ -72,20 +111,13 @@ func isCertificateKey(key string) bool {
 }
 
 func loadIssuedCertificate(root *os.Root, key string) (*pb.IssuedCertificate, error) {
-	chain, err := root.ReadFile(key)
+	chain, err := publicChain(root, key)
 	if err != nil {
 		return nil, err
 	}
 
 	metaKey := strings.TrimSuffix(key, ".crt") + ".json"
-	info, err := root.Lstat(metaKey)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("certificate metadata must be a regular file")
-	}
-	meta, err := root.ReadFile(metaKey)
+	meta, err := readCertificateFile(root, metaKey)
 	if err != nil {
 		return nil, err
 	}

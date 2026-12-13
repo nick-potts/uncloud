@@ -3,7 +3,11 @@ package caddyconfig
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -223,6 +227,73 @@ http://app.example.com {
 			assert.Equal(t, tt.want, normaliseGeneratedTimestamp(config), "Generated Caddyfile doesn't match")
 		})
 	}
+}
+
+func TestSharedHTTPSRoutes(t *testing.T) {
+	web := newContainerRecordWithPorts("web", "10.210.0.2", []string{
+		"waiting.test:8080/https", "both.test:8080/http", "both.test:8080/https",
+		"serving.test:8080/https", "renewing.test:8080/https", "backup.test:8080/https",
+	}, "app")
+	g := NewCaddyfileGenerator("a", "east", nil, nil)
+	g.sites = map[string]siteTLS{
+		"waiting.test":  {Wait: true},
+		"both.test":     {Wait: true},
+		"serving.test":  {File: "/data/serving.pem"},
+		"renewing.test": {File: "/data/renewing.pem", Automate: true},
+		"backup.test":   {RenewalRatio: 1.0 / 6},
+	}
+	file, err := g.Generate(t.Context(), api.Replica{}, []api.Replica{web}, []string{"10.210.1.2"}, false)
+	require.NoError(t, err)
+	require.Contains(t, file, "disable_tlsalpn_challenge")
+	require.Contains(t, file, "http://waiting.test {\n\timport http_challenge")
+	require.NotContains(t, file, "https://waiting.test")
+	require.NotContains(t, file, "https://both.test")
+	require.Contains(t, file, "http://both.test {\n\timport http_challenge\n\treverse_proxy 10.210.0.2:8080")
+	require.Equal(t, 1, strings.Count(file, "respond 503"))
+	require.Contains(t, file, "tls /data/serving.pem /data/serving.pem")
+	require.Contains(t, file, "tls /data/renewing.pem /data/renewing.pem\n\ttls force_automate")
+	require.Contains(t, file, "renewal_window_ratio")
+
+	if bin, err := exec.LookPath("caddy"); err == nil {
+		cmd := exec.CommandContext(t.Context(), bin, "adapt", "--adapter", "caddyfile", "--config", "-")
+		cmd.Stdin = strings.NewReader(file)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+}
+
+func TestChallengeSkipsOfflineIssuer(t *testing.T) {
+	if _, err := exec.LookPath("caddy"); err != nil {
+		t.Skip("requires caddy")
+	}
+	f := startIngress(t)
+	f.generator.sites = map[string]siteTLS{site: {Wait: true}}
+	web := newContainerRecordWithPorts("web", "10.210.0.2", []string{site + ":8080/https"}, "app")
+	file, err := f.generator.Generate(t.Context(), f.record, []api.Replica{web}, []string{"10.210.1.2", "10.210.2.2"}, false)
+	require.NoError(t, err)
+
+	// Use ephemeral ports for the local challenge endpoint, a stopped
+	// issuer and the backup that can actually answer the challenge.
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("answered"))
+	}))
+	defer next.Close()
+	available := func() string {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+		return ln.Addr().String()
+	}
+	file = strings.NewReplacer(
+		"10.210.1.2:9080", available(),
+		"10.210.2.2:9080", next.Listener.Addr().String(),
+		":9080", strings.TrimPrefix(available(), "127.0.0.1"),
+	).Replace(file)
+	config, err := f.client.Adapt(t.Context(), file)
+	require.NoError(t, err)
+	require.NoError(t, f.client.LoadJSON(t.Context(), config))
+	f.url += ".well-known/acme-challenge/" + strings.Repeat("x", 43)
+	f.check(t, "answered")
 }
 
 func TestCaddyfileGeneratorWithCustomConfigs(t *testing.T) {

@@ -55,8 +55,12 @@ http://:9080 {
 	}
 	handle @challenge {
 		route {
+			# Retry a failed dial against our own 404 so the next peer gets a turn.
 			{{- range .Peers }}
-			reverse_proxy {{.}}:9080 {
+			reverse_proxy {{.}}:9080 127.0.0.1:9080 {
+				lb_policy first
+				lb_retries 1
+				fail_duration 5s
 				method GET
 				header_up -*
 				header_up Host {host}
@@ -86,22 +90,39 @@ http://{{$hostname}} {
 	log
 }{{end}}
 {{- range $hostname, $upstreams := .HTTPSHostUpstreams}}
-
-{{- if and $hostname $.Peers (not (index $.HTTPHostUpstreams $hostname)) }}
+{{- $tls := index $.TLS $hostname }}
+{{- if and $hostname (or $.Peers $tls.Wait) (not (index $.HTTPHostUpstreams $hostname)) }}
 
 http://{{$hostname}} {
+	{{- if $.Peers }}
 	import http_challenge
+	{{- end }}
 	handle {
+		{{- if $tls.Wait }}
+		respond 503
+		{{- else }}
 		redir https://{host}{uri} 308
+		{{- end }}
 	}
 }{{end}}
+{{- if not $tls.Wait }}
 
 https://{{$hostname}} {
+	{{- if $tls.File }}
+	tls {{$tls.File}} {{$tls.File}}
+	{{- if $tls.Automate }}
+	tls force_automate
+	{{- end }}
+	{{- else if $tls.RenewalRatio }}
+	tls {
+		renewal_window_ratio {{$tls.RenewalRatio}}
+	}
+	{{- end }}
 	reverse_proxy {{join $upstreams " "}} {
 		import common_proxy
 	}
 	log
-}{{end}}
+}{{end}}{{end}}
 `
 	bootstrapMarker       = "# Uncloud bootstrap for Caddy container "
 	legacyBootstrapMarker = "# NOTE: User-defined configs for services were skipped because Caddy is not running"
@@ -114,6 +135,7 @@ type CaddyfileGenerator struct {
 	machineID string
 	// machineName is the human-friendly name of the machine.
 	machineName string
+	sites       map[string]siteTLS
 	validator   CaddyfileValidator
 	log         *slog.Logger
 }
@@ -193,6 +215,10 @@ func (g *CaddyfileGenerator) Generate(
 	// Track validation errors for reporting.
 	var configErrors []string
 
+	// An ACME request can reach any ingress. Only HTTP-01 can be relayed.
+	if caddyCtr.Caddy == "" && len(g.sites) > 0 && len(peers) > 0 {
+		caddyfile = "{\n\tcert_issuer acme {\n\t\tdisable_tlsalpn_challenge\n\t}\n}\n\n" + caddyfile
+	}
 	if caddyCtr.Caddy != "" {
 		// Render the custom global Caddy config as a Go template with the upstreams.
 		tmplCtx := templateContext{
@@ -311,12 +337,14 @@ func (g *CaddyfileGenerator) generateBaseFromPorts(containers []api.Replica, pee
 	}
 
 	data := struct {
+		TLS                map[string]siteTLS
 		Peers              []string
 		VerifyPath         string
 		VerifyResponse     string
 		HTTPHostUpstreams  map[string][]string
 		HTTPSHostUpstreams map[string][]string
 	}{
+		TLS:                g.sites,
 		Peers:              peers,
 		VerifyPath:         VerifyPath,
 		VerifyResponse:     g.machineID,

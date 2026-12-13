@@ -23,6 +23,29 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
+func TestListSharedCertificatesExcludesPrivateKey(t *testing.T) {
+	storage := newCertificateStorage(t)
+	root, err := os.OpenRoot(storage.server.service.configDir)
+	require.NoError(t, err)
+	defer root.Close()
+	cert := newTestAuthority(t).issue(t, certNow.Add(time.Hour))
+	require.NoError(t, cert.save(root, testHost))
+	response, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
+	require.NoError(t, err)
+	require.Len(t, response.Certificates, 1)
+	item := response.Certificates[0]
+	require.Equal(t, testHost, item.San)
+	require.Equal(t, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.leaf.Raw}), item.Chain)
+	require.Empty(t, item.IssuerData)
+
+	// Even a combined PEM placed under a managed .crt name must be safe to list.
+	storage.add(t, certmagic.StorageKeys.SiteCert("local", testHost), cert.bundle, []string{testHost}, nil)
+	response, err = storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
+	require.NoError(t, err)
+	require.Len(t, response.Certificates, 2)
+	require.Equal(t, item.Chain, response.Certificates[0].Chain)
+}
+
 func TestServerListCertificates(t *testing.T) {
 	for _, sans := range [][]string{
 		{"app.example.com"}, {"*.example.com"}, {"192.0.2.1"}, {"www.example.com", "example.com"},

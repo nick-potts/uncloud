@@ -22,7 +22,7 @@ import (
 
 // runCluster starts the local services after Waypost has verified our assignment.
 func (m *Machine) runCluster(ctx context.Context) error {
-	ingress, err := caddyconfig.NewController(m.state.ID, m.caddyService, DefaultCaddyAdminSockPath, m.store)
+	ingress, err := caddyconfig.NewController(m.state.ID, m.caddyService, DefaultCaddyAdminSockPath, m.store, m.waypost())
 	if err != nil {
 		return fmt.Errorf("create caddyconfig controller: %w", err)
 	}
