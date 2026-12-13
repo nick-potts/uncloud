@@ -83,14 +83,20 @@ func (cli *CLI) ContextOverrideOrCurrent() string {
 
 func (cli *CLI) Waypost() (dir, entry string) {
 	dir, entry = os.Getenv("UNCLOUD_WAYPOST_DIR"), os.Getenv("UNCLOUD_WAYPOST_ENTRY")
-	if dir != "" || entry != "" || cli.conn != nil || cli.Config == nil {
+	if dir != "" || entry != "" {
+		if dir == "" || entry == "" {
+			return "", ""
+		}
 		return dir, entry
 	}
-	cfg := cli.Config.Contexts[cli.ContextOverrideOrCurrent()]
-	if cfg == nil || cfg.WaypostDir == "" || len(cfg.Connections) == 0 {
+	if cli.conn != nil || cli.Config == nil {
 		return "", ""
 	}
-	return cfg.WaypostDir, cfg.Connections[0].MachineID
+	cfg := cli.Config.Contexts[cli.ContextOverrideOrCurrent()]
+	if cfg == nil || cfg.WaypostDir == "" {
+		return "", ""
+	}
+	return cfg.WaypostDir, cfg.Entry
 }
 
 // DirectConnection identifies the destination shown when confirming a deployment.
@@ -160,6 +166,9 @@ func (cli *CLI) ConnectClusterWithOptions(ctx context.Context, opts ConnectOptio
 		return nil, fmt.Errorf("cluster context '%s' not found in the Uncloud config (%s)",
 			contextName, cli.Config.Path())
 	}
+	if cfg.WaypostDir != "" {
+		return connectWaypost(ctx, cfg)
+	}
 	if len(cfg.Connections) == 0 {
 		return nil, fmt.Errorf(
 			"no connection configurations found for cluster context '%s' in the Uncloud config (%s)",
@@ -169,16 +178,9 @@ func (cli *CLI) ConnectClusterWithOptions(ctx context.Context, opts ConnectOptio
 
 	// Try each connection in order until one succeeds.
 	var lastErr error
-	for i, conn := range cfg.Connections {
+	for _, conn := range cfg.Connections {
 		var c *client.Client
-		if cfg.WaypostDir != "" {
-			c, lastErr = client.Visit(ctx, cfg.WaypostDir, conn.MachineID)
-			if lastErr == nil {
-				cfg.SetDefaultConnection(i)
-			}
-		} else {
-			c, lastErr = ConnectCluster(ctx, conn, opts)
-		}
+		c, lastErr = ConnectCluster(ctx, conn, opts)
 		if lastErr == nil {
 			return c, nil
 		}
@@ -187,6 +189,38 @@ func (cli *CLI) ConnectClusterWithOptions(ctx context.Context, opts ConnectOptio
 	return nil, fmt.Errorf("failed to connect to cluster context '%s': "+
 		"all connections (%d) in the Uncloud config (%s) failed; last error: %w",
 		contextName, len(cfg.Connections), cli.Config.Path(), lastErr)
+}
+
+func connectWaypost(ctx context.Context, cfg *config.Context) (*client.Client, error) {
+	var lastErr error
+	if cfg.Entry != "" {
+		c, err := client.Visit(ctx, cfg.WaypostDir, cfg.Entry)
+		if err == nil || ctx.Err() != nil {
+			return c, err
+		}
+		lastErr = err
+	}
+
+	machines, err := waypost.LocalAssignments(ctx, cfg.WaypostDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(machines) == 0 {
+		return nil, fmt.Errorf("no machines in the signed invitation")
+	}
+	delete(machines, cfg.Entry)
+	for _, id := range slices.Sorted(maps.Keys(machines)) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c, err := client.Visit(ctx, cfg.WaypostDir, id)
+		if err == nil {
+			cfg.Entry = id
+			return c, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 type MachineOptions struct {
@@ -243,7 +277,7 @@ func (cli *CLI) EnrollMachine(ctx context.Context, opts MachineOptions) (*client
 		return nil, err
 	}
 
-	cfg.Connections = append([]config.MachineConnection{opts.RemoteMachine.connection(info.Id)}, cfg.Connections...)
+	cfg.Entry = info.Id
 	cli.Config.Contexts[name] = cfg
 	if members == nil {
 		cli.Config.CurrentContext = name
@@ -298,14 +332,6 @@ func NewOperator(ctx context.Context, configPath string) (string, error) {
 	}
 	_, err = waypost.Key(ctx, dir)
 	return dir, err
-}
-
-func (r *RemoteMachine) connection(id string) config.MachineConnection {
-	return config.MachineConnection{
-		SSH:        config.NewSSHDestination(r.User, r.Host, r.Port),
-		SSHKeyFile: r.KeyPath,
-		MachineID:  id,
-	}
 }
 
 // Enroll is shared by SSH and ucind. Only the operator chooses assignments.

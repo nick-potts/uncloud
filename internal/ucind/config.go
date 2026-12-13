@@ -17,20 +17,12 @@ func (p *Provisioner) addClusterToConfig(c Cluster) error {
 		return fmt.Errorf("cluster context '%s' already exists", c.Name)
 	}
 
-	clusterCfg := &config.Context{
-		Name:        c.Name,
-		WaypostDir:  c.WaypostDir,
-		Network:     cluster.DefaultNetwork.String(),
-		Connections: make([]config.MachineConnection, len(c.Machines)),
+	cfg.Contexts[c.Name] = &config.Context{
+		Name:       c.Name,
+		WaypostDir: c.WaypostDir,
+		Network:    cluster.DefaultNetwork.String(),
+		Entry:      c.Machines[0].ID,
 	}
-	for i, m := range c.Machines {
-		clusterCfg.Connections[i] = config.MachineConnection{
-			TCP:       &m.APIAddress,
-			MachineID: m.ID,
-		}
-	}
-
-	cfg.Contexts[c.Name] = clusterCfg
 	cfg.CurrentContext = c.Name
 
 	if err = cfg.Save(); err != nil {

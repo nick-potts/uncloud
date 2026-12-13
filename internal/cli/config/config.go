@@ -48,6 +48,15 @@ func (c *Config) Read() error {
 		return fmt.Errorf("parse config file '%s': %s", c.path, yaml.FormatError(err, true, true))
 	}
 
+	// Older Waypost contexts kept every SSH or TCP bootstrap address.
+	for _, cfg := range c.Contexts {
+		if cfg != nil && cfg.WaypostDir != "" && len(cfg.Connections) > 0 {
+			if cfg.Entry == "" {
+				cfg.Entry = cfg.Connections[0].MachineID
+			}
+			cfg.Connections = nil
+		}
+	}
 	return nil
 }
 

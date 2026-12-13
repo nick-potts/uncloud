@@ -1,11 +1,13 @@
 package context
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
 
 	"charm.land/lipgloss/v2"
+	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/internal/cli"
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/spf13/cobra"
@@ -19,14 +21,14 @@ func NewListCommand() *cobra.Command {
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
-			return list(uncli)
+			return list(cmd.Context(), uncli)
 		},
 	}
 
 	return cmd
 }
 
-func list(uncli *cli.CLI) error {
+func list(ctx context.Context, uncli *cli.CLI) error {
 	if uncli.Config == nil {
 		return fmt.Errorf("context management is not available: Uncloud configuration file is not being used")
 	}
@@ -47,8 +49,17 @@ func list(uncli *cli.CLI) error {
 		if name == currentContext {
 			current = "✓"
 		}
-		connCount := len(uncli.Config.Contexts[name].Connections)
-		t.Row(name, current, fmt.Sprintf("%d", connCount))
+		cfg := uncli.Config.Contexts[name]
+		count := len(cfg.Connections)
+		if cfg.WaypostDir != "" {
+			machines, err := waypost.LocalAssignments(ctx, cfg.WaypostDir)
+			if err != nil {
+				t.Row(name, current, "unavailable")
+				continue
+			}
+			count = len(machines)
+		}
+		t.Row(name, current, fmt.Sprint(count))
 	}
 
 	lipgloss.Println(t)

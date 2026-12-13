@@ -78,3 +78,39 @@ func TestConfig_Save(t *testing.T) {
 		})
 	}
 }
+
+func TestWaypostContextUsesFirstLegacyEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := `contexts:
+  cluster:
+    waypost_dir: /operator
+    connections:
+      - machine_id: second
+        ssh: root@two
+      - machine_id: first
+        ssh: root@one
+  dev:
+    connections:
+      - unix: /run/dev.sock
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := NewFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = NewFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := cfg.Contexts["cluster"]; c.Entry != "second" || len(c.Connections) != 0 {
+		t.Fatalf("unexpected Waypost context: %+v", c)
+	}
+	if got := cfg.Contexts["dev"].Connections[0].Unix; got != "/run/dev.sock" {
+		t.Fatalf("unexpected local connection: %q", got)
+	}
+}

@@ -17,10 +17,8 @@ func TestRemoteMachineSSHAddresses(t *testing.T) {
 		require.Equal(t, "admin", remote.User)
 		require.Equal(t, "2001:db8::1", remote.Host)
 		require.Equal(t, 2200, remote.Port)
-		saved := remote.connection("node1")
-		require.Equal(t, "ssh://admin@[2001:db8::1]:2200", saved.String())
-		require.Equal(t, "/keys/my key", saved.SSHKeyFile)
-		require.Equal(t, "node1", saved.MachineID)
+		require.Equal(t, "admin@2001:db8::1", remote.Destination())
+		require.Equal(t, "/keys/my key", remote.KeyPath)
 	}
 }
 

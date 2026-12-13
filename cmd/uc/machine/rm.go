@@ -20,6 +20,7 @@ import (
 	"github.com/psviderski/uncloud/internal/cli/tui"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/spf13/cobra"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type removeOptions struct {
@@ -67,7 +68,6 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 		}
 	}()
 
-	// Verify the machine exists in the cluster.
 	member, err := client.InspectMachine(ctx, nameOrID)
 	if err != nil {
 		return fmt.Errorf("inspect machine '%s': %w", nameOrID, err)
@@ -82,18 +82,18 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 		return fmt.Errorf("removing a member requires the operator directory")
 	}
 	if entry == m.Id {
-		allMachines, err := client.ListMachines(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("list machines: %w", err)
-		}
+		// Check a survivor directly before resetting the entry. Its peer status can lag after a partition.
 		entry = ""
-		for _, other := range allMachines {
-			if other.Machine.Id != m.Id && other.State == pb.MachineMember_UP {
-				entry = other.Machine.Id
+		others := client.Assignments()
+		delete(others, m.Id)
+		for id := range others {
+			peer := client.MachineContext(ctx, id)
+			if _, err := client.ObservationsClient.InspectMachine(peer, &emptypb.Empty{}); err == nil {
+				entry = id
 				break
 			}
 		}
-		if len(allMachines) > 1 && (dir == "" || entry == "") {
+		if len(others) > 0 && entry == "" {
 			return fmt.Errorf("connect through another machine before removing %q", m.Name)
 		}
 	}
@@ -177,22 +177,10 @@ func remove(ctx context.Context, uncli *cli.CLI, nameOrID string, opts removeOpt
 	}
 	fmt.Printf("Machine '%s' removed from the cluster.\n", m.Name)
 
-	// Remove the connection to the machine from the uncloud config if it exists.
 	if uncli.Config != nil {
-		contextName := uncli.ContextOverrideOrCurrent()
-		if context, ok := uncli.Config.Contexts[contextName]; ok {
-			for i, c := range context.Connections {
-				if c.MachineID == m.Id {
-					context.Connections = slices.Delete(context.Connections, i, i+1)
-					break
-				}
-			}
-			for i, c := range context.Connections {
-				if c.MachineID == entry {
-					context.SetDefaultConnection(i)
-					break
-				}
-			}
+		cfg := uncli.Config.Contexts[uncli.ContextOverrideOrCurrent()]
+		if cfg != nil && cfg.WaypostDir == dir {
+			cfg.Entry = entry
 			if err := uncli.Config.Save(); err != nil {
 				return fmt.Errorf("save config: %w", err)
 			}
