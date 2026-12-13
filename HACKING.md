@@ -29,8 +29,8 @@ available outside the project, so they don't interfere with system packages.
 
 ## Building
 
-This branch uses [Waypost](https://github.com/nick-potts/waypost). You need access to its private repository.
-Install Cargo and OpenSSH. For a Linux build, check out the matching Waypost revision and build the bundle.
+This branch uses [Waypost](https://github.com/nick-potts/waypost). Install Cargo and OpenSSH.
+For a Linux build, check out the matching Waypost revision and build the bundle.
 
 ```shell
 export GOPRIVATE=github.com/nick-potts/waypost

@@ -33,7 +33,7 @@ require (
 	github.com/miekg/dns v1.1.73
 	github.com/mitchellh/mapstructure v1.5.0
 	github.com/moby/term v0.5.2
-	github.com/nick-potts/waypost/go v0.0.0-20261212140217-1cea8f275ce4
+	github.com/nick-potts/waypost/go v0.0.0-20261213005602-a88cbe290c95
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/prometheus/client_golang v1.24.1
