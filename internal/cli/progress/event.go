@@ -41,13 +41,6 @@ func PreDeployHookEventID(serviceName, machineName string) string {
 		tui.Faint.Render(" on ") + machineName
 }
 
-// OldPreDeployHookEventID returns a progress event ID for old pre-deploy hook container cleanup.
-func OldPreDeployHookEventID(serviceName, containerID, machineName string) string {
-	return tui.Faint.Render("Old pre-deploy hook ") +
-		serviceName + tui.Faint.Render("/") + stringid.TruncateID(containerID) +
-		tui.Faint.Render(" on ") + machineName
-}
-
 // ImageEventID returns a progress event ID for image operations on a machine.
 func ImageEventID(image, machineName string) string {
 	return tui.Faint.Render("Image ") + image +
@@ -58,11 +51,6 @@ func ImageEventID(image, machineName string) string {
 func VolumeEventID(volumeName, machineName string) string {
 	return tui.Faint.Render("Volume ") + volumeName +
 		tui.Faint.Render(" on ") + machineName
-}
-
-// HubTunnelEventID returns a progress event ID for the tunnel from a machine to Hub.
-func HubTunnelEventID(machineName string) string {
-	return tui.Faint.Render("Tunnel on ") + machineName
 }
 
 // MachineEventID returns a progress event ID for machine operations.

@@ -35,7 +35,7 @@ type Machine struct {
 }
 
 func (m *Machine) Connect(ctx context.Context) (*client.Client, error) {
-	return client.New(ctx, connector.NewTCPConnector(m.APIAddress))
+	return connector.TCP(m.APIAddress)
 }
 
 type CreateMachineOptions struct {
@@ -75,6 +75,7 @@ func (p *Provisioner) CreateMachine(ctx context.Context, clusterName string, opt
 
 	config := &container.Config{
 		Image: img,
+		Cmd:   []string{"uncloudd", "--data-dir", "/var/lib/ucind"},
 		Labels: map[string]string{
 			ClusterNameLabel: clusterName,
 			MachineNameLabel: machineName,

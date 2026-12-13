@@ -2,97 +2,74 @@ package cli
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
-	"strings"
+	"os/exec"
+	"path/filepath"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
-	"github.com/psviderski/uncloud/api/pb"
+	"github.com/psviderski/uncloud/internal/cli/config"
 	"github.com/psviderski/uncloud/internal/cli/tui"
-	"github.com/psviderski/uncloud/internal/sshexec"
-	"github.com/psviderski/uncloud/scripts"
-	"google.golang.org/protobuf/types/known/emptypb"
+	"github.com/psviderski/uncloud/pkg/client/connector"
 )
 
-const rootUser = "root"
-
 type RemoteMachine struct {
-	User     string
-	Host     string
-	Port     int
-	KeyPath  string
-	UseSSHGo bool // Use Go's built-in SSH library instead of the system ssh CLI command.
+	connector.SSHConnectorConfig
 }
 
-// installCmd returns a shell command that decodes the base64-encoded install script and pipes it
-// into bash, optionally via sudo and with UNCLOUD_* environment variables set.
-func installCmd(scriptBase64, user, version string) string {
-	sudoPrefix := ""
-	var env []string
-
-	// Add the SSH user (non-root) to the uncloud group to allow access to the Uncloud daemon unix socket.
-	if user != rootUser {
-		sudoPrefix = "sudo "
-		env = append(env, "UNCLOUD_GROUP_ADD_USER="+sshexec.Quote(user))
-	}
-	if version != "" {
-		env = append(env, "UNCLOUD_VERSION="+sshexec.Quote(version))
-	}
-
-	envPrefix := ""
-	if len(env) > 0 {
-		envPrefix = strings.Join(env, " ") + " "
-	}
-
-	return fmt.Sprintf("printf '%%s' %s | base64 -d | %s%sbash", scriptBase64, sudoPrefix, envPrefix)
-}
-
-// provisionMachine provisions the remote machine by running the Uncloud install script embedded in the uc CLI.
-// If version is specified, it will be passed to the install script as UNCLOUD_VERSION environment variable.
-func provisionMachine(ctx context.Context, exec sshexec.Executor, version string) error {
-	user, err := exec.Run(ctx, "whoami")
+func ParseRemoteMachine(destination, key string) (*RemoteMachine, error) {
+	user, host, port, err := config.SSHAddress(destination).Parse()
 	if err != nil {
-		return fmt.Errorf("run whoami: %w", err)
+		return nil, fmt.Errorf("parse remote machine: %w", err)
+	}
+	return &RemoteMachine{connector.SSHConnectorConfig{User: user, Host: host, Port: port, KeyPath: key}}, nil
+}
+
+// Run the entire install in one SSH session. Resolve the login on the host since SSH config can select it.
+const installKit = `set -e
+if [ "$(id -u)" != 0 ]; then
+    set -- sudo UNCLOUD_GROUP_ADD_USER="$(id -un)"
+else
+    set --
+fi
+exec "$@" bash -ec '
+dir=$(mktemp -d)
+cleanup() { rm -rf -- "$dir"; }
+trap cleanup EXIT
+cd "$dir"
+tar -xf -
+bash install.sh'`
+
+func provisionMachine(ctx context.Context, remote *RemoteMachine) error {
+	uc, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate uc kit: %w", err)
+	}
+	archive := exec.CommandContext(ctx, "tar", "-C", filepath.Dir(uc), "-cf", "-",
+		"uncloudd", "post", "uninstall.sh", "SHA256SUMS", "install.sh")
+	archive.Stderr = os.Stderr
+	input, err := archive.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := archive.Start(); err != nil {
+		return fmt.Errorf("pack uc kit: %w", err)
 	}
 
-	if user != rootUser {
-		// 'sudo -n' is not used because it fails with 'sudo: a password is required' when the user has no password
-		// in /etc/shadow even though it may have valid sudo access.
-		out, err := exec.Run(ctx, "sudo true")
-		if err != nil {
-			if strings.Contains(out, "password is required") {
-				return fmt.Errorf(
-					"user '%[1]s' requires a password for sudo, but Uncloud needs passwordless sudo or root access "+
-						"to install and configure the uncloudd daemon on the remote machine.\n\n"+
-						"Possible solutions:\n"+
-						"1. Use root user or a user with passwordless sudo instead.\n"+
-						"2. Configure passwordless sudo for the user '%[1]s' by running on the remote machine:\n"+
-						"   echo '%[1]s ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/%[1]s",
-					user)
-			}
-			if strings.Contains(err.Error(), "not in the sudoers file") {
-				return fmt.Errorf(
-					"user '%[1]s' is not in the sudo group or sudoers file so cannot use sudo, but Uncloud needs "+
-						"passwordless sudo or root access to install and configure the uncloudd daemon on the remote "+
-						"machine.\n\n"+
-						"Possible solutions:\n"+
-						"1. Use root user or a user with passwordless sudo instead.\n"+
-						"2. Grant passwordless sudo to the user '%[1]s' by running on the remote machine as root:\n"+
-						"   echo '%[1]s ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/%[1]s",
-					user)
-			}
-			return fmt.Errorf("sudo command failed for user '%s': %w. "+
-				"Please ensure the user has sudo privileges or use root user instead", user, err)
-		}
+	args := remote.Args([]string{"-S", "none"})
+	install := exec.CommandContext(ctx, "ssh", append(args, installKit)...)
+	install.Stdin, install.Stdout, install.Stderr = input, os.Stdout, os.Stderr
+	install.Cancel = func() error { return install.Process.Signal(os.Interrupt) }
+	install.WaitDelay = 5 * time.Second
+	err = install.Run()
+	_ = input.Close()
+	packErr := archive.Wait()
+	if err != nil {
+		return fmt.Errorf("install uc kit (requires root or passwordless sudo): %w", err)
 	}
-
-	scriptBase64 := base64.StdEncoding.EncodeToString([]byte(scripts.InstallScript))
-	cmd := sshexec.QuoteCommand("bash", "-c", "set -o pipefail; "+installCmd(scriptBase64, user, version))
-	if err = exec.Stream(ctx, cmd, os.Stdout, os.Stderr); err != nil {
-		return fmt.Errorf("run install script: %w", err)
+	if packErr != nil {
+		return fmt.Errorf("pack uc kit: %w", packErr)
 	}
 	return nil
 }
@@ -119,35 +96,4 @@ func promptResetMachine(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-func resetAndWaitMachine(ctx context.Context, machineClient pb.MachineClient) error {
-	if _, err := machineClient.Reset(ctx, &pb.ResetRequest{}); err != nil {
-		return fmt.Errorf("reset remote machine: %w. You can also manually run 'uncloud-uninstall' "+
-			"on the remote machine to fully uninstall Uncloud from it", err)
-	}
-
-	fmt.Println("Resetting the remote machine...")
-	if err := waitMachineReady(ctx, machineClient, 1*time.Minute); err != nil {
-		return fmt.Errorf("wait for machine to be ready after reset: %w", err)
-	}
-
-	return nil
-}
-
-// waitMachineReady waits for the machine to be ready to serve requests.
-func waitMachineReady(ctx context.Context, machineClient pb.MachineClient, timeout time.Duration) error {
-	boff := backoff.WithContext(backoff.NewExponentialBackOff(
-		backoff.WithMaxInterval(1*time.Second),
-		backoff.WithMaxElapsedTime(timeout),
-	), ctx)
-
-	inspect := func() error {
-		_, err := machineClient.Inspect(ctx, &emptypb.Empty{})
-		if err != nil {
-			return fmt.Errorf("inspect machine: %w", err)
-		}
-		return nil
-	}
-	return backoff.Retry(inspect, boff)
 }

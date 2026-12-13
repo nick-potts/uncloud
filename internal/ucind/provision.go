@@ -9,13 +9,13 @@ import (
 var ErrNotFound = errors.New("not found")
 
 type Provisioner struct {
-	dockerCli     *client.Client
-	configUpdater *ConfigUpdater
+	dockerCli  *client.Client
+	configPath string
 }
 
-func NewProvisioner(cli *client.Client, configUpdater *ConfigUpdater) *Provisioner {
+func NewProvisioner(cli *client.Client, configPath string) *Provisioner {
 	return &Provisioner{
-		dockerCli:     cli,
-		configUpdater: configUpdater,
+		dockerCli:  cli,
+		configPath: configPath,
 	}
 }
