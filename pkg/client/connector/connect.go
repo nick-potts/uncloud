@@ -1,12 +1,10 @@
 package connector
 
 import (
-	"fmt"
+	"context"
+	"net"
 	"net/netip"
 	"time"
-
-	transport "github.com/psviderski/uncloud/client"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/psviderski/uncloud/pkg/client"
 	"google.golang.org/grpc"
@@ -18,7 +16,9 @@ func TCP(addr netip.AddrPort) (*client.Client, error) {
 	// Limit reconnect delay for local Docker hosts.
 	backoffConfig := backoff.DefaultConfig
 	backoffConfig.MaxDelay = 5 * time.Second
-	return dial(addr.String(), grpc.WithConnectParams(grpc.ConnectParams{
+	return client.New(func(ctx context.Context) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "tcp", addr.String())
+	}, grpc.WithConnectParams(grpc.ConnectParams{
 		Backoff:           backoffConfig,
 		MinConnectTimeout: 5 * time.Second,
 	}))
@@ -26,14 +26,7 @@ func TCP(addr netip.AddrPort) (*client.Client, error) {
 
 // Unix opens the local daemon API.
 func Unix(socketPath string) (*client.Client, error) {
-	return dial("unix:" + socketPath)
-}
-
-func dial(target string, opts ...grpc.DialOption) (*client.Client, error) {
-	opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	conn, err := transport.NewConn(target, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("create Uncloud API client: %w", err)
-	}
-	return client.New(conn), nil
+	return client.New(func(ctx context.Context) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "unix", socketPath)
+	})
 }

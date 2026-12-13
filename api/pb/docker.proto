@@ -12,21 +12,16 @@ service Docker {
   rpc WaitForExit(google.protobuf.StringValue) returns (google.protobuf.Int64Value);
   rpc WaitHealthy(HealthRequest) returns (google.protobuf.Empty);
   rpc StartContainer(StartContainerRequest) returns (google.protobuf.Empty);
-  rpc StopContainer(StopContainerRequest) returns (google.protobuf.Empty);
 
-  rpc ExecContainer(stream ExecContainerRequest) returns (stream ExecContainerResponse);
   rpc ContainerLogs(LogsRequest) returns (stream LogEntry);
 
   // Returns the offered digests already present in Docker's image store.
   rpc PresentImageBlobs(ImageBlobs) returns (ImageBlobs);
-  rpc LoadImage(stream ImageChunk) returns (google.protobuf.Empty);
   rpc PullImage(PullImageRequest) returns (stream JSONMessage);
   rpc ListImages(ListImagesRequest) returns (ListImagesResponse);
   rpc RemoveImage(RemoveImageRequest) returns (RemoveImageResponse);
 
   rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
-  rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
-  rpc RemoveVolume(RemoveVolumeRequest) returns (google.protobuf.Empty);
 
   rpc CreateServiceContainer(CreateServiceContainerRequest) returns (CreateContainerResponse);
   // JSON api.ServiceContainer with the desired spec and live Docker inspection.
@@ -54,52 +49,10 @@ message StartContainerRequest {
   bytes options = 2;
 }
 
-message StopContainerRequest {
-  string id = 1;
-  // JSON serialised container.StopOptions.
-  bytes options = 2;
-}
-
 message RemoveContainerRequest {
   string id = 1;
   // JSON serialised container.RemoveOptions.
   bytes options = 2;
-}
-
-message ExecContainerRequest {
-  oneof payload {
-    // Initial configuration for the exec session. Must be sent as the first message.
-    ExecConfig config = 1;
-    // Raw stdin data to be written to the exec process.
-    bytes stdin = 2;
-    // TTY resize event (only used when TTY is enabled).
-    ResizeEvent resize = 3;
-  }
-}
-
-message ExecConfig {
-  // Container ID to execute the command in.
-  string container_id = 1;
-  // JSON serialised ExecOptions
-  bytes options = 2;
-}
-
-message ResizeEvent {
-  uint32 height = 1;
-  uint32 width = 2;
-}
-
-message ExecContainerResponse {
-  oneof payload {
-    // Exec instance ID returned after creating the exec.
-    string exec_id = 1;
-    // Raw stdout data from the exec process.
-    bytes stdout = 2;
-    // Raw stderr data from the exec process (only when TTY is disabled).
-    bytes stderr = 3;
-    // Exit code of the exec process. Sent as the final message.
-    int32 exit_code = 4;
-  }
 }
 
 message PullImageRequest {
@@ -165,22 +118,6 @@ message CreateVolumeResponse {
   bytes volume = 1;
 }
 
-message ListVolumesRequest {
-  // JSON serialised volume.ListOptions.
-  bytes options = 1;
-}
-
-message ListVolumesResponse {
-  reserved 1;
-  // JSON serialised volume.ListResponse.
-  bytes response = 2;
-}
-
-message RemoveVolumeRequest {
-  string id = 1;
-  bool force = 2;
-}
-
 message CreateServiceContainerRequest {
   string service_id = 1;
   // JSON serialised api.ServiceSpec.
@@ -217,10 +154,6 @@ message Labels {
 message ListServiceContainersRequest {
   // Names or IDs. Omit to inspect all managed containers, including hooks.
   repeated string service_names = 1;
-}
-
-message ImageChunk {
-  bytes data = 1;
 }
 
 message HealthRequest {

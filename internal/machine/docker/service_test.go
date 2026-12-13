@@ -16,7 +16,6 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/system"
-	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/internal/testwaypost"
@@ -178,10 +177,6 @@ func TestListRPCsPreserveDockerFilters(t *testing.T) {
 	engine.EXPECT().ImageList(ctx, image.ListOptions{Filters: filters.NewArgs(label), Manifests: true}).Return(nil, nil).Once()
 	engine.EXPECT().Info(ctx).Return(system.Info{}, nil).Once()
 	_, err = server.ListImages(ctx, &pb.ListImagesRequest{Options: options})
-	require.NoError(t, err)
-
-	engine.EXPECT().VolumeList(ctx, volume.ListOptions{Filters: filters.NewArgs(label)}).Return(volume.ListResponse{}, nil).Once()
-	_, err = server.ListVolumes(ctx, &pb.ListVolumesRequest{Options: options})
 	require.NoError(t, err)
 }
 

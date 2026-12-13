@@ -24,7 +24,6 @@ import (
 	"github.com/containerd/errdefs"
 	dockercommand "github.com/docker/cli/cli/command"
 	dockerconfig "github.com/docker/cli/cli/config"
-	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
@@ -32,7 +31,6 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 	"github.com/docker/go-units"
@@ -130,20 +128,6 @@ func (s *Server) StartContainer(ctx context.Context, req *pb.StartContainerReque
 	}
 
 	if err := s.client.ContainerStart(ctx, req.Id, opts); err != nil {
-		return nil, dockerStatus(err)
-	}
-
-	return &emptypb.Empty{}, nil
-}
-
-// StopContainer stops a container with the given ID and options.
-func (s *Server) StopContainer(ctx context.Context, req *pb.StopContainerRequest) (*emptypb.Empty, error) {
-	var opts container.StopOptions
-	if err := decodeOptions(req.Options, &opts); err != nil {
-		return nil, err
-	}
-
-	if err := s.client.ContainerStop(ctx, req.Id, opts); err != nil {
 		return nil, dockerStatus(err)
 	}
 
@@ -274,35 +258,6 @@ func (s *Server) CreateVolume(ctx context.Context, req *pb.CreateVolumeRequest) 
 	}
 
 	return &pb.CreateVolumeResponse{Volume: volBytes}, nil
-}
-
-// ListVolumes returns a list of all volumes matching the filter.
-func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*pb.ListVolumesResponse, error) {
-	opts := volume.ListOptions{Filters: filters.NewArgs()}
-	if err := decodeOptions(req.Options, &opts); err != nil {
-		return nil, err
-	}
-
-	resp, err := s.client.VolumeList(ctx, opts)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	respBytes, err := json.Marshal(resp)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "marshal response: %v", err)
-	}
-
-	return &pb.ListVolumesResponse{Response: respBytes}, nil
-}
-
-// RemoveVolume removes a volume with the given ID.
-func (s *Server) RemoveVolume(ctx context.Context, req *pb.RemoveVolumeRequest) (*emptypb.Empty, error) {
-	if err := s.client.VolumeRemove(ctx, req.Id, req.Force); err != nil {
-		return nil, dockerStatus(err)
-	}
-
-	return &emptypb.Empty{}, nil
 }
 
 // CreateServiceContainer creates a new container for the service with the given specifications.
@@ -982,220 +937,6 @@ func (w logWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// receiveExecConfig receives and validates the initial exec configuration from the stream.
-func (s *Server) receiveExecConfig(stream pb.Docker_ExecContainerServer) (*pb.ExecConfig, api.ExecOptions, error) {
-	req, err := stream.Recv()
-	if err != nil {
-		return nil, api.ExecOptions{}, status.Errorf(codes.InvalidArgument, "receive config: %v", err)
-	}
-
-	execConfig := req.GetConfig()
-	if execConfig == nil {
-		return nil, api.ExecOptions{}, status.Error(codes.InvalidArgument, "first message must contain exec config")
-	}
-
-	// Unmarshal the Uncloud's execOpts
-	var execOpts api.ExecOptions
-	if err := json.Unmarshal(execConfig.Options, &execOpts); err != nil {
-		return nil, api.ExecOptions{}, status.Errorf(codes.InvalidArgument, "unmarshal exec config: %v", err)
-	}
-
-	return execConfig, execOpts, nil
-}
-
-// handleServerExecInput reads from the gRPC stream and writes to Docker stdin, handling resize requests.
-func (s *Server) handleServerExecInput(
-	ctx context.Context,
-	stream pb.Docker_ExecContainerServer,
-	attachConn types.HijackedResponse,
-	execID string,
-	tty bool,
-) error {
-	slog.Debug("Input goroutine started", "exec_id", execID, "tty", tty)
-	defer slog.Debug("Input goroutine exited", "exec_id", execID)
-
-	defer attachConn.CloseWrite()
-	for {
-		select {
-		case <-ctx.Done():
-			slog.Debug("Input goroutine context canceled via context", "exec_id", execID)
-			return nil
-		default:
-		}
-
-		req, err := stream.Recv()
-		switch {
-		case errors.Is(err, io.EOF):
-			slog.Debug("Input goroutine received EOF", "exec_id", execID)
-			return nil
-		case status.Code(err) == codes.Canceled:
-			// Can be the case when the output goroutine ends and the stream context is canceled.
-			slog.Debug("Input goroutine context canceled", "exec_id", execID)
-			return nil
-		case err == nil:
-			// continue processing
-		default:
-			return fmt.Errorf("receive from stream: %w", err)
-		}
-
-		switch payload := req.Payload.(type) {
-		case *pb.ExecContainerRequest_Stdin:
-			if _, err := attachConn.Conn.Write(payload.Stdin); err != nil {
-				return fmt.Errorf("write to stdin: %w", err)
-			}
-		case *pb.ExecContainerRequest_Resize:
-			if tty {
-				resizeOpts := container.ResizeOptions{
-					Height: uint(payload.Resize.Height),
-					Width:  uint(payload.Resize.Width),
-				}
-				if err := s.client.ContainerExecResize(ctx, execID, resizeOpts); err != nil {
-					slog.Warn("Failed to resize TTY", "err", err, "exec_id", execID)
-				}
-			}
-		}
-	}
-}
-
-// grpcStreamWriter is a writer that sends data to a gRPC stream as stdout or stderr.
-type grpcStreamWriter struct {
-	stream   pb.Docker_ExecContainerServer
-	isStderr bool
-}
-
-func (w *grpcStreamWriter) Write(p []byte) (n int, err error) {
-	data := bytes.Clone(p)
-	resp := &pb.ExecContainerResponse{}
-	if w.isStderr {
-		resp.Payload = &pb.ExecContainerResponse_Stderr{Stderr: data}
-	} else {
-		resp.Payload = &pb.ExecContainerResponse_Stdout{Stdout: data}
-	}
-
-	if err := w.stream.Send(resp); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-// ExecContainer executes a command in a running container with bidirectional streaming for stdin/stdout/stderr.
-func (s *Server) ExecContainer(stream pb.Docker_ExecContainerServer) error {
-	slog.Debug("ExecContainer server-side called")
-	defer slog.Debug("ExecContainer server-side ended")
-
-	ctx := stream.Context()
-
-	// Receive and validate configuration
-	execConfig, execOpts, err := s.receiveExecConfig(stream)
-	if err != nil {
-		return err
-	}
-
-	// Convert to Docker's ExecOptions
-	dockerExecOpts := container.ExecOptions{
-		Cmd:          execOpts.Command,
-		AttachStdin:  execOpts.AttachStdin,
-		AttachStdout: execOpts.AttachStdout,
-		AttachStderr: execOpts.AttachStderr,
-		Tty:          execOpts.Tty,
-		User:         execOpts.User,
-		Privileged:   execOpts.Privileged,
-		WorkingDir:   execOpts.WorkingDir,
-		Env:          execOpts.Env,
-	}
-
-	// Create the exec instance
-	execResp, err := s.client.ContainerExecCreate(ctx, execConfig.ContainerId, dockerExecOpts)
-	if err != nil {
-		if errdefs.IsNotFound(err) {
-			return status.Error(codes.NotFound, err.Error())
-		}
-		return status.Errorf(codes.Internal, "create exec: %v", err)
-	}
-
-	// Send the exec ID back to the client
-	if err := stream.Send(&pb.ExecContainerResponse{
-		Payload: &pb.ExecContainerResponse_ExecId{ExecId: execResp.ID},
-	}); err != nil {
-		return status.Errorf(codes.Internal, "send exec ID: %v", err)
-	}
-	slog.Debug("Sent exec ID to the client", "exec_id", execResp.ID)
-
-	// For detached mode, start without attaching
-	if execOpts.Detach {
-		dockerStartOpts := container.ExecStartOptions{
-			Tty:    dockerExecOpts.Tty,
-			Detach: true,
-		}
-		if err := s.client.ContainerExecStart(ctx, execResp.ID, dockerStartOpts); err != nil {
-			return status.Errorf(codes.Internal, "start exec: %v", err)
-		}
-		return nil
-	}
-
-	// For attached mode, attach to the exec instance
-	attachOpts := container.ExecAttachOptions{
-		Tty: dockerExecOpts.Tty,
-	}
-	attachConn, err := s.client.ContainerExecAttach(ctx, execResp.ID, attachOpts)
-	if err != nil {
-		return status.Errorf(codes.Internal, "attach to exec: %v", err)
-	}
-	defer attachConn.Close()
-	// The Docker client doesn't close the attached connection when ctx is done. Close it to stop waiting for output
-	// from an idle process when the client disconnects or the machine shuts down.
-	defer context.AfterFunc(ctx, attachConn.Close)()
-
-	// Create a cancelable context for the input handler
-	handlerCtx, cancelInput := context.WithCancel(ctx)
-
-	if dockerExecOpts.AttachStdin {
-		go func() {
-			err := s.handleServerExecInput(handlerCtx, stream, attachConn, execResp.ID, dockerExecOpts.Tty)
-			if err != nil {
-				slog.Warn("Error in exec input handler", "err", err, "exec_id", execResp.ID)
-			}
-		}()
-	} else {
-		// If not attaching stdin, close the write side immediately
-		attachConn.CloseWrite()
-	}
-
-	// Docker multiplexes stdout and stderr only for non-TTY sessions.
-	stdout := &grpcStreamWriter{stream: stream}
-	if dockerExecOpts.Tty {
-		_, err = io.Copy(stdout, attachConn.Reader)
-	} else {
-		stderr := &grpcStreamWriter{stream: stream, isStderr: true}
-		_, err = stdcopy.StdCopy(stdout, stderr, attachConn.Reader)
-	}
-	cancelInput()
-	if ctx.Err() != nil {
-		// The attached connection may have been closed before the process exited, so don't report an exit code.
-		return status.FromContextError(ctx.Err()).Err()
-	}
-	if err != nil && err != io.EOF {
-		slog.Warn("Error in exec output handler", "err", err, "exec_id", execResp.ID)
-	}
-
-	inspectResp, err := s.client.ContainerExecInspect(ctx, execResp.ID)
-	if err != nil {
-		slog.Error("Failed to inspect exec after completion", "err", err, "exec_id", execResp.ID)
-		return status.Errorf(codes.Internal, "inspect exec: %v", err)
-	}
-
-	// Send the exit code
-	slog.Debug("Sending exec exit code", "exec_id", execResp.ID, "exit_code", inspectResp.ExitCode)
-	if err := stream.Send(&pb.ExecContainerResponse{
-		Payload: &pb.ExecContainerResponse_ExitCode{ExitCode: int32(inspectResp.ExitCode)},
-	}); err != nil {
-		slog.Error("Failed to send exec exit code", "err", err, "exec_id", execResp.ID)
-		return status.Errorf(codes.Internal, "send exit code: %v", err)
-	}
-
-	return nil
-}
-
 // PresentImageBlobs is a hint. If the store is unavailable Docker can still load a full archive.
 func (s *Server) PresentImageBlobs(ctx context.Context, req *pb.ImageBlobs) (*pb.ImageBlobs, error) {
 	var present pb.ImageBlobs
@@ -1230,58 +971,4 @@ func (s *Server) PresentImageBlobs(ctx context.Context, req *pb.ImageBlobs) (*pb
 		}
 	}
 	return &present, nil
-}
-
-type imageReader struct {
-	pb.Docker_LoadImageServer
-	pending []byte
-}
-
-func (r *imageReader) Read(p []byte) (int, error) {
-	for len(r.pending) == 0 {
-		chunk, err := r.Recv()
-		if err != nil {
-			return 0, err
-		}
-		r.pending = chunk.Data
-	}
-	n := copy(p, r.pending)
-	r.pending = r.pending[n:]
-	return n, nil
-}
-
-func (s *Server) LoadImage(stream pb.Docker_LoadImageServer) error {
-	resp, err := s.client.ImageLoad(stream.Context(), &imageReader{Docker_LoadImageServer: stream}, client.ImageLoadWithQuiet(true))
-	if err != nil {
-		return status.Errorf(codes.Internal, "load image: %v", err)
-	}
-	defer resp.Body.Close()
-	if err := checkLoad(resp.Body); err != nil {
-		return err
-	}
-	return stream.SendAndClose(&emptypb.Empty{})
-}
-
-// Docker may report an unpack failure as plain progress after "Loaded image".
-func checkLoad(body io.Reader) error {
-	decoder := json.NewDecoder(body)
-	for {
-		var msg jsonmessage.JSONMessage
-		err := decoder.Decode(&msg)
-		if err == io.EOF && decoder.InputOffset() > 0 {
-			return nil
-		}
-		if err != nil {
-			return status.Errorf(codes.Internal, "decode Docker load response: %v", err)
-		}
-		if msg.Error != nil {
-			return status.Error(codes.Internal, msg.Error.Message)
-		}
-		if msg.ErrorMessage != "" {
-			return status.Error(codes.Internal, msg.ErrorMessage)
-		}
-		if strings.HasPrefix(strings.TrimSpace(msg.Stream), "Error unpacking image") {
-			return status.Error(codes.Internal, strings.TrimSpace(msg.Stream))
-		}
-	}
 }

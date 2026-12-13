@@ -9,13 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/docker/docker/api/types/image"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/psviderski/uncloud/api/pb"
-	"github.com/psviderski/uncloud/internal/machine/docker"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -25,46 +24,14 @@ import (
 
 const cachedMachine = "good"
 
-type imageLoader struct {
-	dockerclient.APIClient
-	archive, thin []byte
-	machine       string
-}
-
-func (l imageLoader) ImageLoad(ctx context.Context, r io.Reader, _ ...dockerclient.ImageLoadOption) (image.LoadResponse, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return image.LoadResponse{}, err
-	}
-	target := l.machine
-	expected := l.archive
-	if target == cachedMachine {
-		expected = l.thin
-	}
-	if !bytes.Equal(data, expected) {
-		return image.LoadResponse{}, fmt.Errorf("wrong archive (%d bytes)", len(data))
-	}
-	reply := `{"stream":"Loaded image: app:latest"}`
-	switch target {
-	case cachedMachine:
-	case "bad":
-		reply = `{"stream":"Loading"}{"errorDetail":{"message":"disk full"}}`
-	case "broken":
-		reply = `{"stream":`
-	default:
-		return image.LoadResponse{}, fmt.Errorf("missing target")
-	}
-	return image.LoadResponse{JSON: true, Body: io.NopCloser(strings.NewReader(reply))}, nil
-}
-
 type imageProbe struct {
-	pb.DockerServer
+	pb.UnimplementedDockerServer
 	cached, machine string
 }
 
 func (p imageProbe) PresentImageBlobs(ctx context.Context, req *pb.ImageBlobs) (*pb.ImageBlobs, error) {
 	switch p.machine {
-	case cachedMachine:
+	case cachedMachine, "evicted":
 		if len(req.Digests) != 2 || req.Digests[0] != p.cached {
 			return nil, status.Error(codes.InvalidArgument, "unexpected blob offer")
 		}
@@ -96,7 +63,7 @@ func TestPushImage(t *testing.T) {
 		require.NoError(t, tw.Close())
 		return buf.Bytes()
 	}
-	archive := save(true)
+	archive, thin := save(true), save(false)
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/_ping":
@@ -112,16 +79,58 @@ func TestPushImage(t *testing.T) {
 	t.Setenv("DOCKER_TLS_VERIFY", "")
 	t.Setenv("DOCKER_CERT_PATH", "")
 	t.Setenv("DOCKER_API_VERSION", "1.48")
-	conns := &connections{peers: map[string]*grpc.ClientConn{}}
-	for _, id := range []string{cachedMachine, "bad", "broken"} {
-		service := docker.NewService(imageLoader{archive: archive, thin: save(false), machine: id}, t.TempDir())
-		conns.peers[id] = testConnection(t, func(server *grpc.Server) {
-			pb.RegisterDockerServer(server, imageProbe{docker.NewServer(service, nil, nil, docker.ServerOptions{}), cached.String(), id})
+	conns := &connections{peers: map[string]*machineConn{}}
+	var evicted atomic.Bool
+	for _, id := range []string{cachedMachine, "bad", "broken", "evicted"} {
+		peer := testConnection(t, func(server *grpc.Server) {
+			pb.RegisterDockerServer(server, imageProbe{cached: cached.String(), machine: id})
 		})
+		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "POST" || r.URL.Path != "/v1.48/images/load" || r.URL.Query().Get("quiet") != "1" {
+				http.NotFound(w, r)
+				return
+			}
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if id == "evicted" && bytes.Equal(data, thin) {
+				evicted.Store(true)
+				fmt.Fprint(w, `{"stream":"Error unpacking image: missing blob"}`)
+				return
+			}
+			expected := archive
+			if id == cachedMachine {
+				expected = thin
+			}
+			if !bytes.Equal(data, expected) {
+				http.Error(w, "wrong archive", http.StatusBadRequest)
+				return
+			}
+			switch id {
+			case "bad":
+				fmt.Fprint(w, `{"stream":"Loading"}{"errorDetail":{"message":"disk full"}}`)
+			case "broken":
+				fmt.Fprint(w, `{"stream":`)
+			default:
+				fmt.Fprint(w, `{"stream":"Loaded image: app:latest"}`)
+			}
+		}))
+		t.Cleanup(remote.Close)
+		engine, err := dockerclient.NewClientWithOpts(
+			dockerclient.WithHost("tcp://"+remote.Listener.Addr().String()),
+			dockerclient.WithVersion("1.48"),
+		)
+		require.NoError(t, err)
+		peer.engine = engine
+		conns.peers[id] = peer
 	}
 	conns.entry = testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, imageCluster{}) })
 	cli := newClient(conns)
 	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{cachedMachine}}))
+	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{"evicted"}}))
+	require.True(t, evicted.Load(), "the first load must omit the cached layer")
 	err := cli.PushImage(t.Context(), "app:latest", PushImageOptions{AllMachines: true})
 	require.ErrorContains(t, err, "disk full")
 	require.ErrorContains(t, err, "decode Docker load response")
@@ -138,7 +147,7 @@ type imageCluster struct {
 
 func (imageCluster) ListMachines(context.Context, *emptypb.Empty) (*pb.ListMachinesResponse, error) {
 	var resp pb.ListMachinesResponse
-	for _, id := range []string{cachedMachine, "bad", "broken"} {
+	for _, id := range []string{cachedMachine, "bad", "broken", "evicted"} {
 		resp.Machines = append(resp.Machines, &pb.MachineMember{Machine: &pb.MachineInfo{Id: id, Name: id}})
 	}
 	return &resp, nil

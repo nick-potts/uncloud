@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	// Bump this for incompatible RPC changes. Different kits can share a development version.
-	protocol                 = "waypost-2"
-	protocolKey              = "uncloud-protocol"
+	// Bump this for incompatible API changes. Different kits can share a development version.
+	Protocol                 = "waypost-3"
+	ProtocolKey              = "uncloud-protocol"
 	MetadataKeyServerVersion = "uncloud-server-version"
 )
 
@@ -23,16 +23,16 @@ const (
 type ClientProtocol struct{}
 
 func (ClientProtocol) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return map[string]string{protocolKey: protocol}, nil
+	return map[string]string{ProtocolKey: Protocol}, nil
 }
 
 func (ClientProtocol) RequireTransportSecurity() bool { return false }
 
 func checkProtocol(ctx context.Context) error {
-	values := metadata.ValueFromIncomingContext(ctx, protocolKey)
-	if len(values) != 1 || values[0] != protocol {
+	values := metadata.ValueFromIncomingContext(ctx, ProtocolKey)
+	if len(values) != 1 || values[0] != Protocol {
 		return status.Errorf(codes.FailedPrecondition,
-			"expected Uncloud protocol %q, got %q. Use uc and uncloudd from the same build", protocol, values)
+			"expected Uncloud protocol %q, got %q. Use uc and uncloudd from the same build", Protocol, values)
 	}
 	return grpc.SetHeader(ctx, metadata.Pairs(MetadataKeyServerVersion, version.String()))
 }

@@ -30,7 +30,7 @@ func (liveLogs) MachineLogs(req *pb.LogsRequest, stream grpc.ServerStreamingServ
 func TestMachineLogsFollowsHealthyOwnerAfterPeerError(t *testing.T) {
 	a := testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, directory{}) })
 	b := testConnection(t, func(s *grpc.Server) { pb.RegisterMachineServer(s, liveLogs{}) })
-	cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+	cli := newClient(&connections{entry: a, peers: map[string]*machineConn{"a": a, "b": b}})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 

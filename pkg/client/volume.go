@@ -55,7 +55,11 @@ func (cli *Client) ListVolumes(ctx context.Context, filter *api.VolumeFilter) ([
 	}
 
 	machineVolumes, err := onMachines(ctx, cli, targets, func(ctx context.Context) (volume.ListResponse, error) {
-		return cli.Docker.ListVolumes(ctx, volume.ListOptions{})
+		conn, err := cli.conn.machine(ctx)
+		if err != nil {
+			return volume.ListResponse{}, err
+		}
+		return conn.engine.VolumeList(ctx, volume.ListOptions{})
 	})
 	if err != nil {
 		return nil, err
@@ -106,8 +110,12 @@ func (cli *Client) RemoveVolume(ctx context.Context, machineNameOrID, volumeName
 	eventID := cliprogress.VolumeEventID(volumeName, machine.Machine.Name)
 	pw.Event(progress.RemovingEvent(eventID))
 
-	if err = cli.Docker.RemoveVolume(ctx, volumeName, force); err != nil {
+	conn, err := cli.conn.machine(ctx)
+	if err != nil {
 		return err
+	}
+	if err = conn.engine.VolumeRemove(ctx, volumeName, force); err != nil {
+		return engineError(err)
 	}
 	pw.Event(progress.RemovedEvent(eventID))
 

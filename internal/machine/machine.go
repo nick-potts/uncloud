@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/user"
@@ -312,16 +313,18 @@ func (m *Machine) Run(ctx context.Context) error {
 	defer stopPost()
 	errGroup.Go(func() error { return m.runWaypost(postCtx) })
 	readServer := newReader(m)
-	errGroup.Go(func() error { return m.clusterAPIServer.Serve(operator) })
 	errGroup.Go(func() error { return readServer.Serve(reader) })
 
-	errGroup.Go(func() error {
-		slog.Info("Starting cluster API server.", "path", clusterAPIListener.Addr().String())
-		if err := m.clusterAPIServer.Serve(clusterAPIListener); err != nil {
-			return fmt.Errorf("cluster API server failed: %w", err)
-		}
-		return nil
-	})
+	api := newOperatorServer(ctx, m.clusterAPIServer, m.config.DockerClient)
+	for _, listener := range []net.Listener{clusterAPIListener, operator} {
+		errGroup.Go(func() error {
+			slog.Info("Starting cluster API server.", "path", listener.Addr().String())
+			if err := api.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				return fmt.Errorf("serve cluster API: %w", err)
+			}
+			return nil
+		})
+	}
 	// Signal that the machine is ready.
 	close(m.started)
 
@@ -342,14 +345,14 @@ func (m *Machine) Run(ctx context.Context) error {
 		// logs. Graceful stop would otherwise wait for them until clients disconnect.
 		cancelStreams := time.AfterFunc(apiStreamsGracePeriod, m.streamCanceller.Cancel)
 		defer cancelStreams.Stop()
-		forceStop := time.AfterFunc(apiServersStopTimeout, func() {
-			slog.Warn("API servers graceful stop timed out, forcing stop.", "timeout", apiServersStopTimeout)
-			m.clusterAPIServer.Stop()
-		})
-		defer forceStop.Stop()
-
 		slog.Info("Stopping cluster API server.")
-		m.clusterAPIServer.GracefulStop()
+		stopCtx, cancel := context.WithTimeout(context.Background(), apiServersStopTimeout)
+		defer cancel()
+		if err := api.Shutdown(stopCtx); err != nil {
+			slog.Warn("Forcing cluster API shutdown.", "err", err)
+			api.Close()
+		}
+		m.clusterAPIServer.Stop()
 		stopPost()
 		slog.Info("Cluster API server stopped.")
 

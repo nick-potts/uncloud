@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"net"
 	"os"
 
 	"github.com/docker/cli/cli/streams"
@@ -20,17 +21,20 @@ type Client struct {
 	pb.ObservationsClient
 	// Caddy provides Caddy configuration, deployment, and certificate inspection.
 	Caddy *CaddyClient
-	// Docker is a namespaced client for the Docker service to distinguish Uncloud-specific service container operations
-	// from generic Docker operations.
+	// Docker holds the Uncloud operations that run on the container owner.
 	Docker *docker.Client
 }
 
 var _ api.Client = (*Client)(nil)
 
-// New takes ownership of a connection to one machine.
+// New connects to one machine. Each dial opens a fresh stream to the same API socket.
 // Use Visit to enter a network and address its other members directly.
-func New(conn *grpc.ClientConn) *Client {
-	return newClient(&connections{entry: conn})
+func New(dial func(context.Context) (net.Conn, error), opts ...grpc.DialOption) (*Client, error) {
+	conn, err := newMachineConn(dial, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return newClient(&connections{entry: conn}), nil
 }
 
 func newClient(conn *connections) *Client {
