@@ -8,6 +8,7 @@ import (
 	"github.com/psviderski/uncloud/internal/ucind"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client/compose"
+	"github.com/psviderski/uncloud/pkg/client/deploy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -17,7 +18,7 @@ func TestComposeConfigs(t *testing.T) {
 
 	clusterName := "ucind-test.compose-configs"
 	ctx := context.Background()
-	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 1}, true)
+	c, _ := createTestCluster(t, clusterName, ucind.CreateClusterOptions{Machines: 1})
 
 	machine := c.Machines[0]
 	cli, err := machine.Connect(ctx)
@@ -34,15 +35,12 @@ func TestComposeConfigs(t *testing.T) {
 		project, err := compose.LoadProject(ctx, []string{"fixtures/compose-configs.yaml"})
 		require.NoError(t, err)
 
-		deploy, err := compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err := deploy.Plan(ctx)
+		plan, err := compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.Len(t, plan.Services, 1, "Expected 1 service deployment")
 		assert.Empty(t, plan.Volumes, "Expected no volume operations")
 
-		err = deploy.Run(ctx)
+		err = plan.Execute(ctx, cli)
 		require.NoError(t, err)
 
 		svc, err := cli.InspectService(ctx, name)
@@ -89,10 +87,7 @@ func TestComposeConfigs(t *testing.T) {
 		assertServiceMatchesSpec(t, svc, expectedSpec)
 
 		// Verify deployment is up-to-date after initial deployment
-		deploy, err = compose.NewDeployment(ctx, cli, project)
-		require.NoError(t, err)
-
-		plan, err = deploy.Plan(ctx)
+		plan, err = compose.PlanProject(ctx, cli, project, deploy.Options{})
 		require.NoError(t, err)
 		assert.True(t, plan.IsEmpty(), "Expected no new operations after configs deployment")
 

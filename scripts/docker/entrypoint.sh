@@ -32,9 +32,6 @@ echo "Waiting for Docker in Docker to be ready..."
 timeout 60s sh -c "until docker info &> /dev/null; do sleep 0.5; done"
 echo "Docker in Docker is ready."
 
-echo "Loading corrosion image from /images/corrosion.tar..."
-docker load < /images/corrosion.tar
-
 # Make the Uncloud API accessible from the host via port publishing.
 echo "Proxying Uncloud API port 51000/tcp to Unix socket /run/uncloud/api/uncloud.sock..."
 socat TCP-LISTEN:51000,reuseaddr,fork,bind="$(hostname -i)" UNIX-CONNECT:/run/uncloud/api/uncloud.sock &

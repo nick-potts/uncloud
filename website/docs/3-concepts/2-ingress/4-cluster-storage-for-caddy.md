@@ -1,120 +1,80 @@
-# Cluster storage for Caddy
+# Sharing Caddy certificates
 
-Starting with Uncloud [v0.22.0](https://github.com/psviderski/uncloud/releases/tag/v0.22.0), Caddy uses cluster storage
-by default.
+With `uc caddy deploy`, you choose which machines can receive HTTPS private keys. By default that includes
+every machine running the managed Caddy service. To limit access, select the machines that handle public traffic.
 
-The [Uncloud storage module](https://github.com/unlabs-dev/caddy-uncloud) lets Caddy instances share TLS certificates,
-private keys, and ACME challenge tokens through Uncloud's cluster store.
+```shell
+uc caddy deploy --machine east,west
+```
 
-This matters when you run Caddy on multiple machines and distribute traffic between them using DNS or a load balancer.
-In this case, an ACME challenge can reach a different Caddy instance from the one requesting the certificate. Cluster
-storage lets any Caddy instance read the challenge token from the shared cluster store and complete the ACME challenge.
-It uses distributed locks to coordinate certificate issuance. Once one instance obtains a certificate, the others can
-use it too.
+The operator signs this list as part of Waypost membership. Starting a container called `caddy` cannot grant
+access. Removing a machine stops new transfers once its peers learn of the change. It cannot erase keys the
+machine already received.
+
+When moving to a new set of machines, add the new ingresses first. Check that they have the certificates
+before removing the last old ingress. Without a local or reachable copy, Caddy has to place a fresh order.
+
+## Who renews a certificate?
+
+Each machine ranks the selected machines by hashing the hostname with each stable machine ID. The first
+machine normally gets the certificate. Different sites can have different issuers. A rename, a missed heartbeat
+or adding a worker outside the placement leaves the ranking alone.
+
+- **If you remove the issuer**, the next machine moves up. It keeps serving its copy and starts renewal if
+  the certificate is already due.
+- **If the issuer just goes offline**, the ranking stays the same. For a 90-day certificate, the first three
+  machines can start renewal with about 30, 15 and 10 days left. Caddy can also follow the CA's renewal guidance.
+- **If the site is new**, the first machine starts immediately. The next waits five minutes for a copy.
+  All backups can try within ten minutes. A machine without a certificate can forward validation requests
+  while it waits, but it can't serve HTTPS for that hostname yet.
+
+A network split can cause duplicate orders. When the machines reconnect, they prefer the valid certificate
+that expires last and use a hash of the public chain to break ties. Keep DNS and port 80 pointed at working
+ingresses so the CA can validate the domain. A peer can forward an HTTP-01 challenge to the issuer.
+
+Uncloud checks for renewals every 30 seconds. Allow about a minute for a replacement to reach the other
+ingresses. Caddy keeps the old certificate loaded while it orders a replacement. As with other configuration
+reloads, a connection arriving during the switch may need a retry.
+
+## What gets shared?
+
+Waypost announcements contain a hostname, expiry and public chain fingerprint. Caddy machines fetch the
+certificate chain and matching private key over an authenticated, direct stream. They check the name, key,
+validity and trust chain before saving the pair together. Each machine can restart with its local copy.
+ACME accounts stay local.
+
+Sharing covers exact public DNS names from published HTTPS ports. Each host must trust the issuing CA.
+If you install a private root, restart `uncloudd` so it picks up the new trust store.
+Caddy handles custom sites, wildcard certificates, IP addresses and internal names separately. A custom
+`storage` option or a Compose-managed Caddy service leaves certificate storage to you.
+
+Uncloud keeps older peer copies on disk so a saved Caddyfile still works after a failed reload.
+The data directory and its backups contain private keys. Restrict access to both.
+Use `uc caddy cert ls --machine east` to see the local inventory, including older copies. Use
+`uc caddy config --machine east` to check the generated routes and any load errors.
 
 ## Upgrading from earlier versions
 
-Starting with Uncloud v0.22.0, `uc caddy deploy` deploys the Uncloud Caddy image ([
-`ghcr.io/unlabs-dev/caddy-uncloud`](https://github.com/unlabs-dev/caddy-uncloud/pkgs/container/caddy-uncloud)) with
-cluster storage enabled by default.
+This branch requires fresh hosts. If you use `storage uncloud`, export the old store **before** retiring
+the old cluster. The archive includes private keys and account credentials. Keep it private.
 
-Earlier versions deployed the official [`caddy`](https://hub.docker.com/_/caddy) image with local certificate storage.
-Upgrading Uncloud does not change the running Caddy service. Redeploy it to switch to the new default image and cluster
-storage.
-
-Before you deploy, upgrade the [`uc` CLI](../../2-getting-started/1-install-cli.md) and the daemon on all machines to
-v0.22.0 or newer. Follow the [upgrade instructions](https://github.com/psviderski/uncloud/releases/latest) for daemon
-upgrades, including any required migrations from older releases. Check current versions with `uc version` and
-`uc machine ls`.
-
-The first `uc caddy deploy` after the upgrade doesn't know the values you set with earlier versions of `uc`. It replaces
-your image, global config, and machine list with the defaults unless you pass them as flags. If you deployed Caddy only
-to some machines, add `--machine` with the same machines to every `uc caddy deploy` command below.
-
-If you already use `storage uncloud`, your certificates stay where they are. Run `uc caddy deploy` and pass the global
-config you deployed it with, unless it only contains `storage uncloud`:
-
-```shell
-uc caddy deploy --caddyfile global.Caddyfile
-```
-
-### Quick upgrade
-
-Caddy does not copy certificates when you change storage backends. Unless you migrate them first, Caddy will reissue
-them. HTTPS may fail for those domains until that finishes, and a large number of certificates can hit
-[Let's Encrypt rate limits](https://letsencrypt.org/docs/rate-limits/).
-
-Run the command below if you don't mind reissuing all certificates:
-
-```shell
-uc caddy deploy
-```
-
-### Migrating certificates
-
-Follow these steps to keep your existing certificates and avoid HTTPS failures:
-
-1. Deploy the new image but stay on local storage. Use your existing global config if you have one, or an empty file:
+1. With the old CLI connected to the old cluster, find a running Caddy container with `uc inspect caddy`.
+   Replace `CONTAINER_ID` below with its ID. One export covers the old shared store.
 
    ```shell
-   touch local.Caddyfile
-   uc caddy deploy --caddyfile local.Caddyfile
+   umask 077
+   uc exec -T --container CONTAINER_ID caddy caddy storage export --config /etc/caddy/Caddyfile --output - > caddy.tar
+   tar -tf caddy.tar > /dev/null
    ```
 
-2. Find the ID of the Caddy container on each machine:
+2. With the new CLI, initialise the new cluster with one Caddy machine. Before publishing any sites,
+   import the trusted archive into that machine's empty store.
 
    ```shell
-   uc inspect caddy
-   ```
-
-3. Copy the certificates to cluster storage by running this command for each container ID. Each machine stores its own
-   certificates, so don't skip any of them. These
-   [`caddy storage`](https://caddyserver.com/docs/command-line#caddy-storage) commands are experimental.
-
-   ```shell
-   uc exec -T --container CONTAINER_ID caddy sh -c '
-     printf "{\n\tstorage uncloud\n}\n" > /tmp/Caddyfile.cluster
-     caddy storage export --config /etc/caddy/Caddyfile --output - |
-       caddy storage import --config /tmp/Caddyfile.cluster --input -
-     rm /tmp/Caddyfile.cluster
-   '
-   ```
-
-4. Check that all your certificates are in cluster storage:
-
-   ```shell
+   uc exec -T caddy caddy storage import --config /etc/caddy/Caddyfile --input - < caddy.tar
    uc caddy cert ls
    ```
 
-5. Switch Caddy to cluster storage. If you have a custom global config, add `storage uncloud` to it and pass it with
-   `--caddyfile global.Caddyfile` instead. The command warns that all certificates will be reissued. You can ignore this
-   because you've already copied them.
-
-   ```shell
-   uc caddy deploy --caddyfile ""
-   ```
-
-6. Check that the Caddy config includes `storage uncloud` and doesn't show any config load warnings:
-
-   ```shell
-   uc caddy config
-   ```
-
-### Upgrading a Compose deployment
-
-If you manage Caddy with Compose, keep using `uc deploy` and update your Compose file to match the
-[Compose example](3-managing-caddy.md#managing-caddy-with-compose). To keep your certificates, follow the
-[migration steps](#migrating-certificates) with these changes:
-
-- In step 1, update the image and add the `/run/uncloud/api:/run/uncloud/api:ro` volume mount but leave out
-  `storage uncloud` in your global Caddy config (`x-caddy`). Then run `uc deploy`.
-- In step 5, add `storage uncloud` to your global Caddy config, then run `uc deploy`.
-
-## Keeping local storage
-
-To keep local storage, pass a custom Caddyfile without `storage uncloud` using `--caddyfile`. The default Uncloud Caddy
-image supports local storage too. If you use the official `caddy` image, you must also provide a Caddyfile without
-`storage uncloud`.
-
-Deployments using `uc caddy deploy` keep the `/data` mount so local certificates survive container updates. For Compose
-deployments using local storage, keep or add `/var/lib/uncloud/caddy:/data`.
+3. Check the names and expiry dates. Publish the sites on that machine first, then add the other ingresses.
+   Check the certificate served by each new address before switching traffic. Keep the old installation
+   available until you've verified the cutover.

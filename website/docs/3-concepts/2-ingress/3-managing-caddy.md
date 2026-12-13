@@ -3,20 +3,12 @@
 Uncloud automatically deploys Caddy as a global service named `caddy` when you initialise a cluster with
 `uc machine init`. By default, it runs on every machine and routes incoming HTTP/HTTPS traffic to your services.
 
-Since [v0.22.0](https://github.com/psviderski/uncloud/releases/tag/v0.22.0), the default Caddy deployment uses the
-Uncloud Caddy image
-[`ghcr.io/unlabs-dev/caddy-uncloud`](https://github.com/unlabs-dev/caddy-uncloud/pkgs/container/caddy-uncloud) with
-[cluster storage](4-cluster-storage-for-caddy.md) to share TLS certificates across machines. This image is a Caddy build
-that includes the [Uncloud storage module](https://github.com/unlabs-dev/caddy-uncloud) and a few other popular modules
-such as [caddy-l4](https://github.com/mholt/caddy-l4) and [cloudflare](https://github.com/caddy-dns/cloudflare).
+The default deployment uses the official `caddy:2.11.9-alpine` image. Uncloud
+[shares certificates and private keys](4-cluster-storage-for-caddy.md) among the machines you select.
+Use `uc caddy deploy --machine east,west` to limit which machines receive them.
 
-:::warning
-
-If you want to upgrade or redeploy Caddy on an existing cluster created with Uncloud v0.21.0 or earlier, follow
-[Upgrading from earlier versions](4-cluster-storage-for-caddy.md#upgrading-from-earlier-versions) before redeploying
-Caddy.
-
-:::
+If your current Caddyfile uses `storage uncloud`, [export your certificates](4-cluster-storage-for-caddy.md#upgrading-from-earlier-versions)
+before retiring that installation.
 
 ## Checking status
 
@@ -33,9 +25,9 @@ Mode:       global
 Labels:
   uncloud.caddy.managed=
 
-CONTAINER ID   IMAGE                                    CREATED        STATUS       IP ADDRESS   MACHINE
-fb8f390e634d   ghcr.io/unlabs-dev/caddy-uncloud:0.1.4   3 weeks ago    Up 3 weeks   10.210.1.2   prod-ap1
-0182f5d7bd9f   ghcr.io/unlabs-dev/caddy-uncloud:0.1.4   3 weeks ago    Up 3 weeks   10.210.0.2   prod-us1
+CONTAINER ID   IMAGE                 CREATED        STATUS       IP ADDRESS   MACHINE
+fb8f390e634d   caddy:2.11.9-alpine   3 weeks ago    Up 3 weeks   10.210.1.2   prod-ap1
+0182f5d7bd9f   caddy:2.11.9-alpine   3 weeks ago    Up 3 weeks   10.210.0.2   prod-us1
 ```
 
 ## Verifying config
@@ -53,7 +45,8 @@ it's generated.
 
 ## Listing certificates
 
-List the issued certificates in cluster storage:
+Check a machine's local inventory, including copies received from peers. Use `--machine NAME` to compare machines.
+The list can include older certificates.
 
 ```shell
 uc caddy cert ls
@@ -69,7 +62,7 @@ c5f9301e1c06   uncloud.run                     Let's Encrypt             2026-12
 
 ## Deploying or updating Caddy
 
-Deploy Caddy or upgrade it to the latest version of the Uncloud Caddy image:
+Deploy Caddy or update it to the version bundled with your CLI.
 
 ```shell
 uc caddy deploy
@@ -81,7 +74,7 @@ You can set a specific image, global Caddyfile, or limit deployment to specific 
 
 ```shell
 # Deploy a specific version or custom image and keep it for later deployments.
-uc caddy deploy --image ghcr.io/unlabs-dev/caddy-uncloud:0.1.4
+uc caddy deploy --image myorg/caddy:2.11.9
 
 # Deploy with a custom global Caddy config and only on selected machines.
 uc caddy deploy --caddyfile global.Caddyfile --machine machine1,machine2
@@ -99,15 +92,15 @@ See [`uc caddy deploy`](../../9-cli-reference/uc_caddy_deploy.md) for all flags 
 
 A custom Caddyfile replaces the default global config. Uncloud combines this config with the sites generated from
 [published ports](2-publishing-services.md) and
-[custom service configs](2-publishing-services.md#custom-caddy-configuration). Include `storage uncloud` to keep using
-[cluster storage](4-cluster-storage-for-caddy.md):
+[custom service configs](2-publishing-services.md#custom-caddy-configuration). Leave out the `storage` option to
+keep sharing certificates. When multiple machines receive traffic, use HTTP-01 so peers can forward challenges.
 
 ```caddyfile title="global.Caddyfile"
 # Global options.
 {
-    storage uncloud
-    # Uncomment for troubleshooting:
-    # debug
+    cert_issuer acme {
+        disable_tlsalpn_challenge
+    }
 }
 
 # A snippet that can be reused in custom Caddy configs for services (x-caddy).
@@ -129,21 +122,15 @@ uc caddy deploy --caddyfile global.Caddyfile
 
 ## Custom image
 
-A custom image must include the [Uncloud storage module](https://github.com/unlabs-dev/caddy-uncloud) to use cluster
-storage. It must also include `curl` for the health check and start Caddy with `/etc/caddy/Caddyfile`.
-
-The default Uncloud Caddy image
-[`ghcr.io/unlabs-dev/caddy-uncloud`](https://github.com/unlabs-dev/caddy-uncloud/pkgs/container/caddy-uncloud) satisfies
-these requirements. See the [release notes](https://github.com/unlabs-dev/caddy-uncloud/releases/latest) for the Caddy
-version and the list of included modules.
-
-If you need other Caddy modules or want to choose a compatible Caddy version, you can
-[build and deploy your own image](https://github.com/unlabs-dev/caddy-uncloud#building-and-deploying-a-custom-image).
+A custom image must include `curl` for the health check and start Caddy with `/etc/caddy/Caddyfile`.
+For certificate sharing, use a compatible Caddy version with the default data directory at `/data/caddy`.
+The Caddy process needs access to private key files owned by root.
 
 ## Managing Caddy with Compose
 
-Use Compose when you need more control, such as environment variables for a DNS provider. This example uses the
-Cloudflare module included in the default image to obtain a wildcard certificate for `*.example.com`:
+Use Compose when you need more control, such as environment variables for a DNS provider.
+Compose deployments manage their own certificates. This example requires an image built with the
+[Cloudflare module](https://github.com/caddy-dns/cloudflare) for a wildcard certificate.
 
 <Tabs>
 <TabItem value="compose.yaml">
@@ -151,7 +138,7 @@ Cloudflare module included in the default image to obtain a wildcard certificate
 ```yaml
 services:
   caddy:
-    image: ghcr.io/unlabs-dev/caddy-uncloud:0.1.4
+    image: myorg/caddy-cloudflare:2.11.9
     environment:
       # unix// is not a typo. Caddy uses network/address format, not a unix:// URL.
       CADDY_ADMIN: unix//run/caddy/admin.sock
@@ -164,12 +151,9 @@ services:
       start_period: 10s
       start_interval: 1s
     volumes:
-      - /var/lib/uncloud/caddy:/etc/caddy:ro
+      - /var/lib/uncloud-waypost/caddy:/etc/caddy:ro
       # Persists TLS certificates and other assets when using Caddy's default local storage.
-      - /var/lib/uncloud/caddy:/data
-      # Uncloud API socket is required by the cluster storage module (https://github.com/unlabs-dev/caddy-uncloud).
-      # Mount the directory, not the socket file, so Caddy sees a replacement socket after the daemon restarts.
-      - /run/uncloud/api:/run/uncloud/api:ro
+      - /var/lib/uncloud-waypost/caddy:/data
       - /run/uncloud/caddy:/run/caddy
     x-ports:
       - 80:80@host
@@ -193,11 +177,6 @@ secrets:
 <TabItem value="Caddyfile">
 
 ```caddyfile
-# Global options.
-{
-    storage uncloud
-}
-
 # Obtain a wildcard TLS certificate for all subdomains of example.com using DNS challenge with Cloudflare.
 # It will be used for services that publish ports with hostnames under example.com.
 *.example.com {
@@ -220,7 +199,7 @@ uc deploy
 :::info note
 
 Keep the `environment`, `volumes`, and `x-ports` properties as shown, including the source paths of the volume mounts.
-The Uncloud daemon and the storage module rely on them.
+These paths assume the installer’s default data directory. Adjust them if you changed it.
 
 :::
 

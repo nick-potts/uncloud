@@ -9,10 +9,9 @@ uc deploy [FLAGS] [SERVICE...] [flags]
 ## Options
 
 ```
-      --build-arg stringArray   Set a build-time variable for services. Used in Dockerfiles that declare the variable with ARG.
-                                Can be specified multiple times. Format: --build-arg VAR=VALUE
-      --build-pull              Always attempt to pull newer versions of base images before building service images.
-  -f, --file strings            One or more Compose files to deploy services from. (default compose.yaml)
+      --build-arg stringArray   Set a build-time variable. Repeat --build-arg VAR=VALUE for each variable.
+      --build-pull              Always attempt to pull newer versions of base images before building.
+  -f, --file strings            One or more Compose files. (default compose.yaml)
   -h, --help                    help for deploy
       --no-build                Do not build new images before deploying services.
       --no-cache                Do not use cache when building images.

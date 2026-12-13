@@ -38,11 +38,10 @@ uc build [FLAGS] [SERVICE...] [flags]
 ## Options
 
 ```
-      --build-arg stringArray   Set a build-time variable for services. Used in Dockerfiles that declare the variable with ARG.
-                                Can be specified multiple times. Format: --build-arg VAR=VALUE
+      --build-arg stringArray   Set a build-time variable. Repeat --build-arg VAR=VALUE for each variable.
       --check                   Check the build configuration for services without building them.
       --deps                    Also build services declared as dependencies of the selected services.
-  -f, --file strings            One or more Compose files to build. (default compose.yaml)
+  -f, --file strings            One or more Compose files. (default compose.yaml)
   -h, --help                    help for build
   -m, --machine strings         Machine names or IDs to push the built images to (requires --push).
                                 Can be specified multiple times or as a comma-separated list. (default is all machines or x-machines)

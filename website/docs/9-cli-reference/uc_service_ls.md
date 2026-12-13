@@ -1,6 +1,6 @@
 # uc service ls
 
-List services.
+List services from this machine’s last-known inventory.
 
 ```
 uc service ls [flags]

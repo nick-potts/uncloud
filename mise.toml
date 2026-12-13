@@ -13,7 +13,6 @@ protoc-gen-go = "1.34.2"
 protoc-gen-go-grpc = "1.5.1"
 
 [vars]
-corrosion_version = "2026.6.15"
 ucind_image = "ghcr.io/psviderski/ucind:latest"
 
 [env]
@@ -93,8 +92,8 @@ raw_args = true
 run = "go run ./cmd/ucind"
 
 [tasks."ucind:image"]
-description = "Build the ucind Docker image"
-run = "docker build --build-arg CORROSION_VERSION={{vars.corrosion_version}} -t {{vars.ucind_image}} --target ucind ."
+description = "Build the local ucind image on Linux with Go, Cargo and ../waypost"
+run = "scripts/docker/build-ucind.sh {{vars.ucind_image}}"
 
 [tasks."ucind:cleanup"]
 description = "Remove ucind managed containers and networks"

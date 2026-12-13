@@ -29,7 +29,21 @@ available outside the project, so they don't interfere with system packages.
 
 ## Building
 
-Build the CLI:
+This branch uses [Waypost](https://github.com/nick-potts/waypost). Install Cargo and OpenSSH.
+For a Linux build, check out the matching Waypost revision and build the bundle.
+
+```shell
+git clone https://github.com/nick-potts/waypost.git ../waypost
+git -C ../waypost checkout "$(go list -m -f '{{.Version}}' github.com/nick-potts/waypost/go | cut -d- -f3)"
+scripts/build-linux.sh dist
+tar -C dist -xzf "dist/uncloud-linux-$(uname -m).tar.gz"
+export PATH="$PWD/dist:$PATH"
+```
+
+Keep the binaries, install scripts and checksum file together. Machine setup copies them over SSH.
+Use a fresh host. The installer stores machine data in `/var/lib/uncloud-waypost`.
+
+Build just the CLI:
 
 ```shell
 go build -o uc ./cmd/uc
@@ -51,19 +65,24 @@ GOOS=linux GOARCH=amd64 go build -o uncloudd ./cmd/uncloudd
 
 ## Testing
 
-Run all tests (unit and e2e):
+Follow the [Uncloud-in-Docker setup](#uncloud-in-docker-ucind) first. The ingress tests run a local
+Caddy process. These commands run the unit and end-to-end tests with the same tools as CI.
 
 ```shell
-make test
+export UNCLOUD_TEST_WAYPOST="$(command -v post)"
+mise exec caddy@2.11.9 -- make test
+```
+
+To exercise certificate transfers and HTTP-01 forwarding, put the matching `post` and `caddy` binaries on
+your path. The process tests use local peers and temporary data directories.
+
+```shell
+UNCLOUD_TEST_WAYPOST="$(command -v post)" go test -race ./internal/machine/caddyconfig
 ```
 
 ### End-to-end tests
 
-E2e tests run inside Docker using the [Uncloud-in-Docker](#uncloud-in-docker-ucind) image. Build it first:
-
-```shell
-mise ucind:image
-```
+Follow the [Uncloud-in-Docker setup](#uncloud-in-docker-ucind) to build the image and put `post` on your path.
 
 ⚠️ NOTE: You need to rebuild the `ucind` image every time you make changes to the daemon code if you want to test them
 in e2e tests.
@@ -153,15 +172,14 @@ The server opens the site (http://localhost:3000/) in your browser and reloads i
 The [`ucind`](./cmd/ucind) CLI lets you run Uncloud clusters locally using Docker containers instead of real machines.
 Each cluster machine runs as a Docker container connected to a shared Docker network.
 
-Cluster machines use the `ghcr.io/psviderski/ucind:latest` Docker image by default. It may not always have the latest
-changes to the `uncloudd` daemon code as it's not automatically rebuilt on CI yet.
-
-You can rebuild it locally to pick up the latest changes, including your work in progress, and test them in a UCinD
-cluster:
+Follow [Building](#building) on Linux, then build the local image before running `ucind` or the e2e tests.
 
 ```shell
 mise ucind:image
+export PATH="$PWD/../waypost/target/release:$PATH"
 ```
+
+You can also run `scripts/docker/build-ucind.sh ghcr.io/psviderski/ucind:latest` directly. Keep this image private.
 
 Create a cluster with 3 machines:
 
