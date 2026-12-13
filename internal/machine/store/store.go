@@ -19,8 +19,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const profile = "profile"
-
 // The operator assigns network identities. Only the owner supplies runtime
 // information. A disconnected machine retains its assignment and last observation.
 type Store struct {
@@ -37,6 +35,8 @@ type Store struct {
 }
 
 type collection struct {
+	topic   string
+	known   map[string]uint64
 	values  map[string][]byte
 	changed chan struct{}
 }
@@ -46,22 +46,37 @@ func (c *collection) notify() {
 	c.changed = make(chan struct{})
 }
 
-func New() *Store {
-	return &Store{profiles: collection{make(map[string][]byte), make(chan struct{})},
-		inventories: collection{make(map[string][]byte), make(chan struct{})}}
+func newCollection(topic string) collection {
+	return collection{topic: topic, values: make(map[string][]byte), changed: make(chan struct{})}
 }
 
-// Attach returns this machine's assignment from the verified invitation.
+func New() *Store {
+	return &Store{profiles: newCollection("profile"), inventories: newCollection("containers")}
+}
+
+// Attach restores the directory and last observations from local disk before
+// WireGuard, DNS and ingress start. No remote machine needs to be reachable.
 func (s *Store) Attach(ctx context.Context, node *waypost.Node) (*pb.MachineInfo, error) {
 	owner, err := node.Identity(ctx)
 	if err != nil {
 		return nil, err
 	}
 	s.node, s.local = node, owner
-	if err := s.directory(ctx); err != nil {
-		return nil, err
+	for _, read := range s.readers(ctx) {
+		if err := read(); err != nil {
+			return nil, err
+		}
 	}
 	return s.GetMachine(ctx, owner)
+}
+
+// Attach reads each source once. Follow repeats the same reads, waiting for changes.
+func (s *Store) readers(ctx context.Context) []func() error {
+	return []func() error{
+		func() error { return s.directory(ctx) },
+		func() error { return s.refresh(ctx, &s.profiles) },
+		func() error { return s.refresh(ctx, &s.inventories) },
+	}
 }
 
 func (s *Store) directory(ctx context.Context) error {
@@ -75,7 +90,7 @@ func (s *Store) directory(ctx context.Context) error {
 	}
 	var saved map[string][]byte
 	if s.revision == 0 {
-		c, err := s.node.Snapshot(ctx, s.local, containers)
+		c, err := s.node.Snapshot(ctx, s.local, s.inventories.topic)
 		if err != nil {
 			return err
 		}
@@ -129,42 +144,12 @@ func (s *Store) Restore(assigned map[string]*pb.MachineInfo, saved map[string][]
 // membership. Readers only see observations of currently assigned machines.
 func (s *Store) Follow(ctx context.Context) error {
 	group, ctx := errgroup.WithContext(ctx)
-	group.Go(func() error {
-		for {
-			if err := s.directory(ctx); err != nil {
-				return err
-			}
-		}
-	})
-	for name, c := range map[string]*collection{profile: &s.profiles, containers: &s.inventories} {
+	for _, read := range s.readers(ctx) {
 		group.Go(func() error {
-			known := map[string]uint64{}
 			for {
-				owners, updates, err := s.node.Changes(ctx, name, known)
-				if err != nil {
+				if err := read(); err != nil {
 					return err
 				}
-				next := make(map[string]uint64, len(owners))
-				for _, id := range owners {
-					next[id] = known[id]
-					delete(known, id)
-				}
-				s.mu.Lock()
-				for id := range known {
-					delete(c.values, id)
-				}
-				for _, change := range updates {
-					data, err := base64.StdEncoding.DecodeString(change.Value)
-					if err != nil {
-						s.mu.Unlock()
-						return err
-					}
-					c.values[change.Owner] = data
-					next[change.Owner] = change.Version
-				}
-				c.notify()
-				s.mu.Unlock()
-				known = next
 			}
 		})
 	}
@@ -174,7 +159,36 @@ func (s *Store) Follow(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) publish(ctx context.Context, c *collection, name string, data []byte) error {
+func (s *Store) refresh(ctx context.Context, c *collection) error {
+	owners, updates, err := s.node.Changes(ctx, c.topic, c.known)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := make(map[string]uint64, len(owners))
+	for _, id := range owners {
+		next[id] = c.known[id]
+		delete(c.known, id)
+	}
+	for id := range c.known {
+		delete(c.values, id)
+	}
+	for _, change := range updates {
+		data, err := base64.StdEncoding.DecodeString(change.Value)
+		if err != nil {
+			return err
+		}
+		c.values[change.Owner] = data
+		next[change.Owner] = change.Version
+	}
+	c.known = next
+	c.notify()
+	return nil
+}
+
+func (s *Store) publish(ctx context.Context, c *collection, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.node == nil || s.assigned[s.local] == nil {
@@ -183,7 +197,7 @@ func (s *Store) publish(ctx context.Context, c *collection, name string, data []
 	if bytes.Equal(c.values[s.local], data) {
 		return nil
 	}
-	if _, err := s.node.Publish(ctx, name, base64.StdEncoding.EncodeToString(data)); err != nil {
+	if _, err := s.node.Publish(ctx, c.topic, base64.StdEncoding.EncodeToString(data)); err != nil {
 		return err
 	}
 	c.values[s.local] = data
@@ -199,7 +213,7 @@ func (s *Store) PublishMachine(ctx context.Context, info *pb.MachineInfo) error 
 	if err != nil {
 		return err
 	}
-	return s.publish(ctx, &s.profiles, profile, data)
+	return s.publish(ctx, &s.profiles, data)
 }
 
 func (s *Store) machine(id string) (*pb.MachineInfo, error) {

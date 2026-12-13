@@ -11,8 +11,6 @@ import (
 	"github.com/psviderski/uncloud/pkg/api"
 )
 
-const containers = "containers"
-
 // PublishContainers replaces only this machine's inventory. An empty inventory
 // withdraws all of its containers. Failed Docker reads must never call this.
 func (s *Store) PublishContainers(ctx context.Context, inventory []api.Replica) error {
@@ -26,7 +24,7 @@ func (s *Store) PublishContainers(ctx context.Context, inventory []api.Replica) 
 	if err != nil {
 		return err
 	}
-	return s.publish(ctx, &s.inventories, containers, data)
+	return s.publish(ctx, &s.inventories, data)
 }
 
 // Containers returns a read-only view shared by DNS and Caddy until

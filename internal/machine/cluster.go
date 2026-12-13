@@ -47,6 +47,9 @@ func (m *Machine) runCluster(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := m.configurePeers(machines); err != nil {
+		return err
+	}
 
 	group, ctx := errgroup.WithContext(ctx)
 	start := func(name string, run func(context.Context) error) {
@@ -58,32 +61,9 @@ func (m *Machine) runCluster(ctx context.Context) error {
 		})
 	}
 	start("observations", m.store.Follow)
-	ready := make(chan struct{})
 	start("WireGuard", func(ctx context.Context) error {
-		// Follow loads the last known profiles on its first local read. With no
-		// other members it waits for a join, so use the assignment immediately.
-		if len(machines) > 1 {
-			select {
-			case <-changed:
-				machines, changed, err = m.store.Machines()
-				if err != nil {
-					return err
-				}
-			case <-ctx.Done():
-				return nil
-			}
-		}
-		if err := m.configurePeers(machines); err != nil {
-			return err
-		}
-		close(ready)
 		return m.runWireGuard(ctx, changed)
 	})
-	select {
-	case <-ready:
-	case <-ctx.Done():
-		return group.Wait()
-	}
 	start("machine profile", m.runMachineSync)
 	start("containers", m.syncDockerContainers)
 	start("metrics", metrics.New(m.IP()).Run)
