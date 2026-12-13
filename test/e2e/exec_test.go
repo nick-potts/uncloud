@@ -76,6 +76,27 @@ func TestExecBasicCommands(t *testing.T) {
 	serviceName := "test-exec-service"
 	deployTestService(t, ctx, cli, serviceName, 1)
 
+	t.Run("reply after stdin EOF over Waypost", func(t *testing.T) {
+		operator := visitCluster(t, c)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		var stdout, stderr bytes.Buffer
+		exit, err := operator.ExecContainer(ctx, serviceName, "", api.ExecOptions{
+			Command:      []string{"sh", "-c", "wc -c; echo done >&2; exit 42"},
+			AttachStdin:  true,
+			AttachStdout: true,
+			AttachStderr: true,
+			Stdin:        strings.NewReader("hello"),
+			Stdout:       &stdout,
+			Stderr:       &stderr,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "5", strings.TrimSpace(stdout.String()))
+		assert.Equal(t, "done\n", stderr.String())
+		assert.Equal(t, 42, exit)
+	})
+
 	// Test: Execute a simple echo command
 	t.Run("echo command", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
