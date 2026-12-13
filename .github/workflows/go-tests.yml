@@ -49,7 +49,11 @@ jobs:
 
       - name: Run tests
         run: |
+          git clone --no-checkout https://github.com/nick-potts/waypost.git ../waypost
+          git -C ../waypost checkout "$(go list -m -f '{{.Version}}' github.com/nick-potts/waypost/go | cut -d- -f3)"
           mise ucind:image
+          export PATH="$PWD/../waypost/target/release:$PATH"
+          export UNCLOUD_TEST_WAYPOST="$PWD/../waypost/target/release/post"
           make test
     timeout-minutes: 15
 
