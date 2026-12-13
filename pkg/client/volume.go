@@ -15,20 +15,31 @@ import (
 func (cli *Client) CreateVolume(
 	ctx context.Context, machineNameOrID string, opts volume.CreateOptions,
 ) (api.MachineVolume, error) {
+	return cli.CreateVolumeOnMachine(ctx, machineNameOrID, "", opts)
+}
+
+// CreateVolumeOnMachine uses a selected machine's ID and display name.
+// Without a display name it resolves the machine by name or ID.
+func (cli *Client) CreateVolumeOnMachine(
+	ctx context.Context, machineID, machineName string, opts volume.CreateOptions,
+) (api.MachineVolume, error) {
 	var resp api.MachineVolume
 
 	if opts.Name == "" {
 		return resp, fmt.Errorf("volume name is required (anonymous volumes are not supported)")
 	}
 
-	machine, err := cli.InspectMachine(ctx, machineNameOrID)
-	if err != nil {
-		return resp, fmt.Errorf("inspect machine '%s': %w", machineNameOrID, err)
+	if machineName == "" {
+		machine, err := cli.InspectMachine(ctx, machineID)
+		if err != nil {
+			return resp, fmt.Errorf("inspect machine '%s': %w", machineID, err)
+		}
+		machineID, machineName = machine.Machine.Id, machine.Machine.Name
 	}
-	ctx = MachineContext(ctx, machine.Machine.Id)
+	ctx = MachineContext(ctx, machineID)
 
 	pw := progress.ContextWriter(ctx)
-	eventID := cliprogress.VolumeEventID(opts.Name, machine.Machine.Name)
+	eventID := cliprogress.VolumeEventID(opts.Name, machineName)
 	pw.Event(progress.CreatingEvent(eventID))
 
 	vol, err := cli.Docker.CreateVolume(ctx, opts)
@@ -37,8 +48,8 @@ func (cli *Client) CreateVolume(
 	}
 
 	resp = api.MachineVolume{
-		MachineID:   machine.Machine.Id,
-		MachineName: machine.Machine.Name,
+		MachineID:   machineID,
+		MachineName: machineName,
 		Volume:      vol,
 	}
 	pw.Event(progress.CreatedEvent(eventID))
@@ -100,13 +111,22 @@ func (cli *Client) RemoveVolume(ctx context.Context, machineNameOrID, volumeName
 	if err != nil {
 		return fmt.Errorf("inspect machine '%s': %w", machineNameOrID, err)
 	}
-	ctx = MachineContext(ctx, machine.Machine.Id)
+	return cli.RemoveMachineVolume(ctx, api.MachineVolume{
+		MachineID:   machine.Machine.Id,
+		MachineName: machine.Machine.Name,
+		Volume:      volume.Volume{Name: volumeName},
+	}, force)
+}
+
+// RemoveMachineVolume removes a volume returned by ListVolumes from its owner.
+func (cli *Client) RemoveMachineVolume(ctx context.Context, vol api.MachineVolume, force bool) error {
+	ctx = MachineContext(ctx, vol.MachineID)
 
 	pw := progress.ContextWriter(ctx)
-	eventID := cliprogress.VolumeEventID(volumeName, machine.Machine.Name)
+	eventID := cliprogress.VolumeEventID(vol.Volume.Name, vol.MachineName)
 	pw.Event(progress.RemovingEvent(eventID))
 
-	if err = cli.Docker.RemoveVolume(ctx, volumeName, force); err != nil {
+	if err := cli.Docker.RemoveVolume(ctx, vol.Volume.Name, force); err != nil {
 		return err
 	}
 	pw.Event(progress.RemovedEvent(eventID))

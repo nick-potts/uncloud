@@ -10,9 +10,8 @@ import (
 
 // CreateVolumeOperation creates a volume on a specific machine.
 type CreateVolumeOperation struct {
-	VolumeSpec api.VolumeSpec
-	MachineID  string
-	// MachineName is used for formatting the operation as part of the deployment plan.
+	VolumeSpec  api.VolumeSpec
+	MachineID   string
 	MachineName string
 }
 
@@ -21,7 +20,8 @@ func (o *CreateVolumeOperation) Execute(ctx context.Context, cli Client) error {
 		return fmt.Errorf("invalid volume type: '%s', expected '%s'", o.VolumeSpec.Type, api.VolumeTypeVolume)
 	}
 
-	if _, err := cli.CreateVolume(ctx, o.MachineID, o.VolumeSpec.DockerCreateOptions()); err != nil {
+	_, err := cli.CreateVolumeOnMachine(ctx, o.MachineID, o.MachineName, o.VolumeSpec.DockerCreateOptions())
+	if err != nil {
 		return fmt.Errorf("create volume: %w", err)
 	}
 

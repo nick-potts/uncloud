@@ -163,18 +163,10 @@ func (c *recordingClient) WaitContainerHealthy(
 	return c.healthErr
 }
 
-func (c *recordingClient) CreateVolume(
-	context.Context, string, volume.CreateOptions,
+func (c *recordingClient) CreateVolumeOnMachine(
+	context.Context, string, string, volume.CreateOptions,
 ) (api.MachineVolume, error) {
-	panic("unexpected CreateVolume call")
-}
-
-func (c *recordingClient) ListVolumes(context.Context, *api.VolumeFilter) ([]api.MachineVolume, error) {
-	panic("unexpected ListVolumes call")
-}
-
-func (c *recordingClient) RemoveVolume(context.Context, string, string, bool) error {
-	panic("unexpected RemoveVolume call")
+	panic("unexpected CreateVolumeOnMachine call")
 }
 
 func (c *recordingClient) OnMachine(_, _, _ string) api.ContainerOperations { return c }

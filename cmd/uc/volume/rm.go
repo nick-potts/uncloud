@@ -99,7 +99,7 @@ func remove(ctx context.Context, uncli *cli.CLI, names []string, opts removeOpti
 	// Remove the volumes one by one collecting errors.
 	var removeErr error
 	for _, v := range volumes {
-		if err = client.RemoveVolume(ctx, v.MachineID, v.Volume.Name, opts.force); err != nil {
+		if err = client.RemoveMachineVolume(ctx, v, opts.force); err != nil {
 			if !errors.Is(err, api.ErrNotFound) {
 				removeErr = errors.Join(removeErr, fmt.Errorf("failed to remove volume '%s' on machine '%s': %w",
 					v.Volume.Name, v.MachineName, err))

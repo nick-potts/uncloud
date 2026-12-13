@@ -113,7 +113,7 @@ func create(ctx context.Context, uncli *cli.CLI, name string, opts createOptions
 		DriverOpts: driverOpts,
 		Labels:     labels,
 	}
-	vol, err := client.CreateVolume(ctx, selectedMachine.Id, createOpts)
+	vol, err := client.CreateVolumeOnMachine(ctx, selectedMachine.Id, selectedMachine.Name, createOpts)
 	if err != nil {
 		return fmt.Errorf("create volume '%s' on machine '%s': %w", name, selectedMachine.Name, err)
 	}
