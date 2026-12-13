@@ -117,6 +117,10 @@ func TestPushImage(t *testing.T) {
 			pb.RegisterDockerServer(server, imageProbe{docker.NewServer(service, nil, nil, docker.ServerOptions{}), cached.String(), id})
 		})
 	}
+	entry := testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, imageEntry{}) })
+	connected := newClient(&connections{entry: entry, peers: conns.peers})
+	require.NoError(t, connected.PushImage(t.Context(), "app", PushImageOptions{}))
+
 	conns.entry = testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, imageCluster{}) })
 	cli := newClient(conns)
 	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{"good"}}))
@@ -128,6 +132,14 @@ func TestPushImage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, conns.entry.Close())
 	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{"good"}}))
+}
+
+type imageEntry struct {
+	pb.UnimplementedObservationsServer
+}
+
+func (imageEntry) InspectMachine(context.Context, *emptypb.Empty) (*pb.InspectMachineResponse, error) {
+	return &pb.InspectMachineResponse{Machine: &pb.MachineInfo{Id: "good", Name: "local"}}, nil
 }
 
 type imageCluster struct {

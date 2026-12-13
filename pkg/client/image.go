@@ -142,19 +142,22 @@ type PushImageOptions struct {
 // PushImage pushes a local Docker image to the specified machines. If no machines are specified,
 // it pushes to the machine the client is connected to.
 func (cli *Client) PushImage(ctx context.Context, image string, opts PushImageOptions) error {
-	targets := opts.Machines
-	if opts.AllMachines {
-		targets = nil
-	} else if len(targets) == 0 {
+	var machines api.MachineMembersList
+	if !opts.AllMachines && len(opts.Machines) == 0 {
 		connected, err := cli.ObservationsClient.InspectMachine(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("inspect connected machine: %w", err)
 		}
-		targets = []string{connected.Machine.Id}
-	}
-	machines, err := cli.conn.resolve(ctx, targets)
-	if err != nil {
-		return fmt.Errorf("list machines: %w", err)
+		machines = api.MachineMembersList{{Machine: connected.Machine}}
+	} else {
+		if opts.AllMachines {
+			opts.Machines = nil
+		}
+		var err error
+		machines, err = cli.conn.resolve(ctx, opts.Machines)
+		if err != nil {
+			return fmt.Errorf("list machines: %w", err)
+		}
 	}
 
 	local, err := dockerclient.NewClientWithOpts(dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation())
