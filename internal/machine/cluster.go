@@ -116,7 +116,7 @@ func (m *Machine) requestMachineSync() {
 	}
 }
 
-// syncMachineInfo publishes local state. The mesh ignores unchanged snapshots.
+// syncMachineInfo publishes the changing part of the machine profile.
 func (m *Machine) syncMachineInfo(ctx context.Context) error {
 	info := m.Info(ctx)
 	// Retain the last known version if Docker is unavailable.
@@ -127,6 +127,8 @@ func (m *Machine) syncMachineInfo(ctx context.Context) error {
 		}
 		info.DockerVersion = old.DockerVersion
 	}
+	// The signed assignment already carries the subnet, keys and interface settings.
+	info.Network = &pb.NetworkConfig{Endpoints: info.Network.Endpoints}
 	return m.store.PublishMachine(ctx, info)
 }
 

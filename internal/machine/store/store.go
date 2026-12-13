@@ -125,7 +125,7 @@ func (s *Store) Restore(assigned map[string]*pb.MachineInfo, saved map[string][]
 	s.inventories.notify()
 }
 
-// Follow reconnects through the resident endpoint. Changes can arrive before
+// Follow watches the local Waypost endpoint. Changes can arrive before
 // membership. Readers only see observations of currently assigned machines.
 func (s *Store) Follow(ctx context.Context) error {
 	group, ctx := errgroup.WithContext(ctx)
