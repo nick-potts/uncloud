@@ -55,8 +55,7 @@ This command looks for a Compose file in your current working directory and:
 
 1. **Builds images** for services with a `build` section using your local Docker and tags them with the current Git
    version
-2. **Pushes built images** directly **to cluster machines** using
-   [unregistry](https://github.com/psviderski/unregistry), transferring only the missing layers
+2. **Pushes built images** directly to the selected machines over Waypost
 3. **Plans the deployment** and shows you what will change, asking for confirmation
 4. **Creates any missing volumes** on target machines
 5. **Deploys service containers** using the built images and latest configuration changes with zero-downtime rolling
@@ -262,9 +261,9 @@ uc image push myapp:latest
 uc image push myapp:latest -m machine1,machine2
 ```
 
-This command uploads the image from your local Docker to the cluster machines using
-[unregistry](https://github.com/psviderski/unregistry) running as part of the Uncloud daemon on each machine. It
-efficiently transfers only the image layers that don't already exist on the target machines.
+`uc` exports the image from your local Docker once. It asks each target machine which layers it already has,
+then sends the missing layers over Waypost. Docker loads the image on each machine. If a machine can't reuse
+layers, `uc` sends it the full image.
 
 After pushing the image, update your Compose file to reference it:
 

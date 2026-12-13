@@ -251,8 +251,12 @@ func (cli containerOwner) StopContainer(ctx context.Context, id string, opts con
 	ctx, event := cli.target(ctx, id)
 	pw := progress.ContextWriter(ctx)
 	pw.Event(progress.StoppingEvent(event))
-	if err := cli.Docker.StopContainer(ctx, id, opts); err != nil {
+	conn, err := cli.conn.machine(ctx)
+	if err != nil {
 		return err
+	}
+	if err := conn.engine.ContainerStop(ctx, id, opts); err != nil {
+		return engineError(err)
 	}
 	pw.Event(progress.StoppedEvent(event))
 	return nil
@@ -316,13 +320,11 @@ func (cli *Client) ExecContainer(
 		return -1, fmt.Errorf("no containers found in service %s", serviceNameOrID)
 	}
 
-	ctx = MachineContext(ctx, ctr.MachineID)
-
-	// Execute the command in the container
-	exitCode, err := cli.Docker.ExecContainer(ctx, machinedocker.ExecConfig{
-		ContainerID: ctr.Container.ID,
-		Options:     execOpts,
-	})
+	conn, err := cli.conn.machine(MachineContext(ctx, ctr.MachineID))
+	if err != nil {
+		return -1, err
+	}
+	exitCode, err := conn.exec(ctx, ctr.Container.ID, execOpts)
 	if err != nil {
 		return exitCode, fmt.Errorf("exec in container %s: %w", ctr.Container.Name, err)
 	}

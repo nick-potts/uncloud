@@ -9,14 +9,13 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-func testConnection(t *testing.T, register func(*grpc.Server)) *grpc.ClientConn {
+func testConnection(t *testing.T, register func(*grpc.Server)) *machineConn {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -24,7 +23,9 @@ func testConnection(t *testing.T, register func(*grpc.Server)) *grpc.ClientConn 
 	register(server)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
-	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := newMachineConn(func(ctx context.Context) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "tcp", listener.Addr().String())
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 	return conn
@@ -56,7 +57,7 @@ func (worker) InspectMachine(ctx context.Context, _ *emptypb.Empty) (*pb.Inspect
 func TestDirectSelection(t *testing.T) {
 	a := testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, directory{}) })
 	b := testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, worker{}) })
-	cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+	cli := newClient(&connections{entry: a, peers: map[string]*machineConn{"a": a, "b": b}})
 	ctx := metadata.AppendToOutgoingContext(t.Context(), "other", "kept")
 	resp, err := cli.InspectMachines(ctx, []string{"alpha", "b", "beta"})
 	require.NoError(t, err)
@@ -87,7 +88,7 @@ func TestUnknownPresenceDoesNotMeanServiceAbsent(t *testing.T) {
 		pb.RegisterDockerServer(s, inventory{})
 	})
 	b := testConnection(t, func(s *grpc.Server) {})
-	cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+	cli := newClient(&connections{entry: a, peers: map[string]*machineConn{"a": a, "b": b}})
 	_, err := cli.InspectService(t.Context(), "web")
 	require.ErrorContains(t, err, "beta")
 }
@@ -95,7 +96,7 @@ func TestUnknownPresenceDoesNotMeanServiceAbsent(t *testing.T) {
 func TestFanOutUsesIntroductionsAfterEntryLoss(t *testing.T) {
 	a := testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, directory{}) })
 	b := testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, worker{}) })
-	cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+	cli := newClient(&connections{entry: a, peers: map[string]*machineConn{"a": a, "b": b}})
 	ctx := metadata.AppendToOutgoingContext(t.Context(), "other", "kept")
 	members, err := cli.ListMachines(ctx, nil)
 	require.NoError(t, err)
@@ -140,7 +141,7 @@ func TestEmptyInventoryAndMissingReplyAreDifferent(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := testConnection(t, func(s *grpc.Server) { pb.RegisterDockerServer(s, missingInventory{data: data}) })
-			cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+			cli := newClient(&connections{entry: a, peers: map[string]*machineConn{"a": a, "b": b}})
 			results, err := cli.ServiceContainers(t.Context(), "web")
 			require.NoError(t, err)
 			require.Len(t, results, 2)

@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	dockerclient "github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/docker/docker/pkg/stringid"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -251,20 +252,24 @@ func indexImageBlobs(archive *io.SectionReader) []imageBlob {
 }
 
 func (cli *Client) pushArchive(ctx context.Context, file io.ReaderAt, size int64, blobs []imageBlob) error {
+	conn, err := cli.conn.machine(ctx)
+	if err != nil {
+		return err
+	}
 	full := io.NewSectionReader(file, 0, size)
 	if len(blobs) == 0 {
-		return cli.loadImage(ctx, full)
+		return conn.loadImage(ctx, full)
 	}
 	offer := &pb.ImageBlobs{}
 	for _, b := range blobs {
 		offer.Digests = append(offer.Digests, b.digest)
 	}
-	resp, err := cli.Docker.GRPCClient.PresentImageBlobs(ctx, offer)
+	resp, err := pb.NewDockerClient(conn).PresentImageBlobs(ctx, offer)
 	if err != nil && status.Code(err) != codes.Unimplemented {
 		return err
 	}
 	if len(resp.GetDigests()) == 0 {
-		return cli.loadImage(ctx, full)
+		return conn.loadImage(ctx, full)
 	}
 	present := make(map[string]bool, len(resp.Digests))
 	for _, d := range resp.Digests {
@@ -279,37 +284,43 @@ func (cli *Client) pushArchive(ctx context.Context, file io.ReaderAt, size int64
 		}
 	}
 	parts = append(parts, io.NewSectionReader(file, start, size-start))
-	err = cli.loadImage(ctx, io.MultiReader(parts...))
+	err = conn.loadImage(ctx, io.MultiReader(parts...))
 	// Docker may have garbage-collected a blob between the probe and the load.
-	if status.Code(err) == codes.Internal && ctx.Err() == nil {
-		return cli.loadImage(ctx, full)
+	if err != nil && ctx.Err() == nil && !dockerclient.IsErrConnectionFailed(err) {
+		return conn.loadImage(ctx, full)
 	}
 	return err
 }
 
-func (cli *Client) loadImage(ctx context.Context, archive io.Reader) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stream, err := cli.Docker.GRPCClient.LoadImage(ctx)
+func (c *machineConn) loadImage(ctx context.Context, archive io.Reader) error {
+	resp, err := c.engine.ImageLoad(ctx, archive, dockerclient.ImageLoadWithQuiet(true))
 	if err != nil {
-		return err
+		return fmt.Errorf("load image: %w", err)
 	}
+	defer resp.Body.Close()
+	return checkLoad(resp.Body)
+}
+
+// Docker may report an unpack failure as plain progress after "Loaded image".
+func checkLoad(body io.Reader) error {
+	decoder := json.NewDecoder(body)
 	for {
-		chunk := make([]byte, 256<<10)
-		n, err := io.ReadFull(archive, chunk)
-		if err == io.EOF {
-			break
+		var msg jsonmessage.JSONMessage
+		err := decoder.Decode(&msg)
+		if err == io.EOF && decoder.InputOffset() > 0 {
+			return nil
 		}
-		if err != nil && err != io.ErrUnexpectedEOF {
-			return err
+		if err != nil {
+			return fmt.Errorf("decode Docker load response: %w", err)
 		}
-		if err = stream.Send(&pb.ImageChunk{Data: chunk[:n]}); err == io.EOF {
-			// CloseAndRecv returns the server error when Docker rejects the archive early.
-			break
-		} else if err != nil {
-			return err
+		if msg.Error != nil {
+			return msg.Error
+		}
+		if msg.ErrorMessage != "" {
+			return errors.New(msg.ErrorMessage)
+		}
+		if strings.HasPrefix(strings.TrimSpace(msg.Stream), "Error unpacking image") {
+			return errors.New(strings.TrimSpace(msg.Stream))
 		}
 	}
-	_, err = stream.CloseAndRecv()
-	return err
 }

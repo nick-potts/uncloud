@@ -8,7 +8,6 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/volume"
-
 	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/pkg/api"
@@ -17,9 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Client is a gRPC client for the Docker service that provides a similar interface to the Docker HTTP client.
-// TODO: it doesn't seem there is much value in having this intermediate Docker client.
-// Consider merging it into the main pkg/client.
+// Client calls the Docker operations that need Uncloud state on the machine.
 type Client struct {
 	GRPCClient pb.DockerClient
 }
@@ -44,20 +41,6 @@ func (c *Client) StartContainer(ctx context.Context, id string, opts container.S
 	}
 
 	_, err = c.GRPCClient.StartContainer(ctx, &pb.StartContainerRequest{
-		Id:      id,
-		Options: optsBytes,
-	})
-	return dockerError(err)
-}
-
-// StopContainer stops a container with the given ID and options.
-func (c *Client) StopContainer(ctx context.Context, id string, opts container.StopOptions) error {
-	optsBytes, err := json.Marshal(opts)
-	if err != nil {
-		return fmt.Errorf("marshal options: %w", err)
-	}
-
-	_, err = c.GRPCClient.StopContainer(ctx, &pb.StopContainerRequest{
 		Id:      id,
 		Options: optsBytes,
 	})
@@ -124,29 +107,6 @@ func (c *Client) CreateVolume(ctx context.Context, opts volume.CreateOptions) (v
 	}
 
 	return vol, nil
-}
-
-func (c *Client) ListVolumes(ctx context.Context, opts volume.ListOptions) (volume.ListResponse, error) {
-	var result volume.ListResponse
-	data, err := json.Marshal(opts)
-	if err != nil {
-		return result, err
-	}
-	resp, err := c.GRPCClient.ListVolumes(ctx, &pb.ListVolumesRequest{Options: data})
-	if err != nil {
-		return result, err
-	}
-	err = json.Unmarshal(resp.Response, &result)
-	return result, err
-}
-
-// RemoveVolume removes a volume with the given ID.
-func (c *Client) RemoveVolume(ctx context.Context, id string, force bool) error {
-	_, err := c.GRPCClient.RemoveVolume(ctx, &pb.RemoveVolumeRequest{
-		Id:    id,
-		Force: force,
-	})
-	return dockerError(err)
 }
 
 func (c *Client) InspectServiceContainer(ctx context.Context, id string) (api.ServiceContainer, error) {

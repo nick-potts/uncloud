@@ -41,7 +41,7 @@ func TestComposeOwnerReads(t *testing.T) {
 		pb.RegisterDockerServer(s, &alpha)
 	})
 	b := testConnection(t, func(s *grpc.Server) { pb.RegisterDockerServer(s, &beta) })
-	cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+	cli := newClient(&connections{entry: a, peers: map[string]*machineConn{"a": a, "b": b}})
 	project := &types.Project{Services: types.Services{}}
 	for _, name := range []string{"web", "api", "worker"} {
 		project.Services[name] = types.ServiceConfig{Name: name, Image: "busybox:1.37"}
@@ -81,7 +81,7 @@ func TestInspectServicesRejectsPartialInventory(t *testing.T) {
 		pb.RegisterDockerServer(s, alpha)
 	})
 	b := testConnection(t, func(s *grpc.Server) { pb.RegisterDockerServer(s, &pb.UnimplementedDockerServer{}) })
-	cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+	cli := newClient(&connections{entry: a, peers: map[string]*machineConn{"a": a, "b": b}})
 	services, err := cli.InspectServices(t.Context(), []string{"api", "web", "worker", "caddy"})
 	require.ErrorContains(t, err, "beta")
 	require.Equal(t, codes.Unimplemented, status.Code(err))

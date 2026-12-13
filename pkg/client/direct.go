@@ -9,9 +9,12 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/containerd/errdefs"
+	dockerclient "github.com/docker/docker/client"
 	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/api/pb"
 	transport "github.com/psviderski/uncloud/client"
+	"github.com/psviderski/uncloud/internal/grpcversion"
 	"github.com/psviderski/uncloud/pkg/api"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -20,7 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-// Visit owns one temporary Waypost endpoint and one lazy gRPC connection per invited machine.
+// Visit owns one temporary Waypost endpoint and lazy connections to each invited machine.
 func Visit(ctx context.Context, dir, entry string) (*Client, error) {
 	if dir == "" || entry == "" {
 		return nil, errors.New("set both UNCLOUD_WAYPOST_DIR and UNCLOUD_WAYPOST_ENTRY")
@@ -34,16 +37,12 @@ func Visit(ctx context.Context, dir, entry string) (*Client, error) {
 	conns := &connections{
 		visit:   visit,
 		entryID: entry,
-		peers:   make(map[string]*grpc.ClientConn),
+		peers:   make(map[string]*machineConn),
 	}
 	for _, id := range visit.Names() {
-		conn, err := transport.NewConn(
-			"passthrough:///machine",
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-				return visit.Dial(ctx, id)
-			}),
-		)
+		conn, err := newMachineConn(func(ctx context.Context) (net.Conn, error) {
+			return visit.Dial(ctx, id)
+		})
 		if err != nil {
 			conns.Close()
 			return nil, err
@@ -71,10 +70,47 @@ func (cli *Client) Assignments() map[string]string {
 	return cli.conn.visit.Assignments()
 }
 
+// Each machine needs its own HTTP connection pool. A pooled connection never calls the dialer again.
+type machineConn struct {
+	*grpc.ClientConn
+	engine *dockerclient.Client
+}
+
+func newMachineConn(dial func(context.Context) (net.Conn, error), opts ...grpc.DialOption) (*machineConn, error) {
+	opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return dial(ctx) }))
+	conn, err := transport.NewConn("passthrough:///machine", opts...)
+	if err != nil {
+		return nil, fmt.Errorf("create Uncloud API client: %w", err)
+	}
+
+	engine, err := dockerclient.NewClientWithOpts(
+		dockerclient.WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) }),
+		dockerclient.WithHTTPHeaders(map[string]string{grpcversion.ProtocolKey: grpcversion.Protocol}),
+		dockerclient.WithAPIVersionNegotiation(),
+	)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("create Docker client: %w", err)
+	}
+	return &machineConn{ClientConn: conn, engine: engine}, nil
+}
+
+func (c *machineConn) Close() error {
+	return errors.Join(c.engine.Close(), c.ClientConn.Close())
+}
+
+func engineError(err error) error {
+	if errdefs.IsNotFound(err) {
+		return fmt.Errorf("%w: %w", api.ErrNotFound, err)
+	}
+	return err
+}
+
 type connections struct {
-	entry   *grpc.ClientConn
+	entry   *machineConn
 	entryID string
-	peers   map[string]*grpc.ClientConn
+	peers   map[string]*machineConn
 	visit   *waypost.Session
 	// A deployment already listed the machines for placement. Keep its
 	// labels for subsequent fan-out, never its liveness as evidence.
@@ -102,7 +138,7 @@ func MachineContext(ctx context.Context, nameOrID string) context.Context {
 	return context.WithValue(ctx, destination{}, nameOrID)
 }
 
-func (c *connections) connection(ctx context.Context) (*grpc.ClientConn, error) {
+func (c *connections) machine(ctx context.Context) (*machineConn, error) {
 	target := ctx.Value(destination{})
 	if target == nil {
 		return c.entry, nil
@@ -175,7 +211,7 @@ func (c *connections) resolve(ctx context.Context, namesOrIDs []string) (api.Mac
 }
 
 func (c *connections) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	conn, err := c.connection(ctx)
+	conn, err := c.machine(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +219,7 @@ func (c *connections) NewStream(ctx context.Context, desc *grpc.StreamDesc, meth
 }
 
 func (c *connections) Invoke(ctx context.Context, method string, req, reply any, opts ...grpc.CallOption) error {
-	conn, err := c.connection(ctx)
+	conn, err := c.machine(ctx)
 	if err != nil {
 		return err
 	}

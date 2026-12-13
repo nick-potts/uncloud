@@ -13,7 +13,6 @@ import (
 
 	"github.com/docker/cli/cli/connhelper/commandconn"
 	"github.com/psviderski/uncloud/pkg/client"
-	"google.golang.org/grpc"
 )
 
 // controlSocketPath returns a unique control socket path for the SSH connection.
@@ -70,13 +69,13 @@ func (cfg SSHConnectorConfig) open(args []string) (*client.Client, error) {
 	if cfg.SockPath != "" {
 		args = append(args, "--socket", cfg.SockPath)
 	}
-	return dial("passthrough:///", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+	return client.New(func(ctx context.Context) (net.Conn, error) {
 		conn, err := commandconn.New(ctx, "ssh", args...)
 		if err != nil {
 			return nil, fmt.Errorf("SSH connection to '%s': %w", cfg.Destination(), err)
 		}
 		return conn, nil
-	}))
+	})
 }
 
 func (cfg SSHConnectorConfig) buildSSHArgs(controlPath string) []string {
