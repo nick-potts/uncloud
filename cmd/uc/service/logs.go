@@ -132,7 +132,7 @@ func RunLogs(ctx context.Context, uncli *cli.CLI, args []string, opts logs.Optio
 
 	// Collect log streams from all services. When service names come from a Compose file,
 	// skip the ones that are not found in the cluster (they may have been removed or not deployed yet).
-	machineIDsSet := mapset.NewSet[string]()
+	machineNames := mapset.NewSet[string]()
 	svcStreams := make([]<-chan api.ServiceLogEntry, 0, len(serviceArgs))
 	var foundServices, notFoundServices []string
 
@@ -151,8 +151,10 @@ func RunLogs(ctx context.Context, uncli *cli.CLI, args []string, opts logs.Optio
 		svcStreams = append(svcStreams, ch)
 		foundServices = append(foundServices, sa.Service)
 
-		machineIDs := svc.MachineIDs()
-		machineIDsSet.Append(machineIDs...)
+		// Keep column widths stable across machine and container filters.
+		for _, ctr := range append(svc.Containers, svc.HookContainers...) {
+			machineNames.Add(ctr.MachineName)
+		}
 	}
 
 	if fromCompose {
@@ -175,19 +177,7 @@ func RunLogs(ctx context.Context, uncli *cli.CLI, args []string, opts logs.Optio
 		stream = merger.Stream()
 	}
 
-	// Fetch machine names for all machines (machineIDsSet) service containers are running on.
-	// Note: this is the full set per service, not narrowed by --machine or per-container filters,
-	// so the formatter may pad columns wider than strictly needed when filters are active.
-	machines, err := c.ListMachines(ctx, machineIDsSet.ToSlice())
-	if err != nil {
-		return fmt.Errorf("list machines: %w", err)
-	}
-	machineNames := make([]string, 0, len(machines))
-	for _, m := range machines {
-		machineNames = append(machineNames, m.Machine.Name)
-	}
-
-	formatter := logs.NewFormatter(machineNames, foundServices, opts.UTC)
+	formatter := logs.NewFormatter(machineNames.ToSlice(), foundServices, opts.UTC)
 
 	// Print merged logs.
 	for entry := range stream {

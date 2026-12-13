@@ -47,23 +47,25 @@ func (cli *Client) ServiceLogs(
 		containers = slices.Collect(maps.Values(selected))
 	}
 
-	machines, err := cli.ListMachines(ctx, opts.Machines)
-	if err != nil {
-		return svc, nil, fmt.Errorf("list machines: %w", err)
+	// A machine without a selected container may still be a valid cluster member.
+	unmatched := make(map[string]bool, len(opts.Machines))
+	for _, name := range opts.Machines {
+		unmatched[name] = true
 	}
 
 	sources := make([]api.ServiceLogEntryMetadata, 0, len(containers))
 	for _, ctr := range containers {
-		// Skip containers not running on the specified machines.
-		m := machines.FindByNameOrID(ctr.MachineID)
-		if len(opts.Machines) > 0 && m == nil {
+		if len(opts.Machines) > 0 && !slices.Contains(opts.Machines, ctr.MachineID) &&
+			!slices.Contains(opts.Machines, ctr.MachineName) {
 			continue
 		}
 
-		// Machine name for ServiceLogEntry metadata and friendlier error message.
-		machineName := ctr.MachineID
-		if m != nil {
-			machineName = m.Machine.Name
+		delete(unmatched, ctr.MachineID)
+		delete(unmatched, ctr.MachineName)
+
+		machineName := ctr.MachineName
+		if machineName == "" {
+			machineName = ctr.MachineID
 		}
 
 		sources = append(sources, api.ServiceLogEntryMetadata{
@@ -74,6 +76,11 @@ func (cli *Client) ServiceLogs(
 			MachineName: machineName,
 			Hook:        ctr.Container.Config.Labels[api.LabelHook],
 		})
+	}
+	if len(unmatched) > 0 {
+		if _, err := cli.ListMachines(ctx, opts.Machines); err != nil {
+			return svc, nil, fmt.Errorf("list machines: %w", err)
+		}
 	}
 	if len(sources) == 0 {
 		return svc, nil, errors.New("no service containers found on the specified machine(s)")

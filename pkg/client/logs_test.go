@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/psviderski/uncloud/api/pb"
@@ -46,4 +47,41 @@ func TestMachineLogsFollowsHealthyOwnerAfterPeerError(t *testing.T) {
 
 	cancel()
 	collectEntries(t, logs, 0)
+}
+
+type hookLogs struct{ missingInventory }
+
+func (hookLogs) ContainerLogs(req *pb.LogsRequest, stream grpc.ServerStreamingServer[pb.LogEntry]) error {
+	return stream.Send(&pb.LogEntry{Stream: pb.LogEntry_STDOUT, Timestamp: timestamppb.Now(), Message: []byte(req.Id)})
+}
+
+func TestServiceLogsAfterEntryLoss(t *testing.T) {
+	a := testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, directory{}) })
+	b := testConnection(t, func(s *grpc.Server) {
+		pb.RegisterDockerServer(s, hookLogs{missingInventory{data: `[{"Id":"hook","State":{},"Config":{"Labels":{
+ "uncloud.service.name":"web","uncloud.service.id":"one","uncloud.service.hook":"pre-deploy"
+ }},"ServiceSpec":{"name":"web"}}]`}})
+	})
+	cli := newClient(&connections{entry: a, peers: map[string]*grpc.ClientConn{"a": a, "b": b}})
+	ctx := t.Context()
+	_, _, err := cli.ServiceLogs(ctx, "web", api.ServiceLogsOptions{Machines: []string{"beta", "unknown"}})
+	require.ErrorContains(t, err, "machines not found: unknown")
+	_, _, err = cli.ServiceLogs(ctx, "web", api.ServiceLogsOptions{Machines: []string{"alpha"}})
+	require.ErrorContains(t, err, "no service containers found")
+	_, err = cli.ListMachines(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, a.Close())
+	for _, machines := range [][]string{nil, {"beta"}, {"b"}} {
+		t.Run(fmt.Sprint(machines), func(t *testing.T) {
+			svc, logs, err := cli.ServiceLogs(ctx, "web", api.ServiceLogsOptions{Machines: machines, Containers: []string{"hook"}})
+			require.NoError(t, err)
+			require.Empty(t, svc.Containers)
+			entries := collectEntries(t, logs, 0)
+			require.Len(t, entries, 1)
+			require.NoError(t, entries[0].Err)
+			require.Equal(t, "hook", string(entries[0].Message))
+			require.Equal(t, "beta", entries[0].Metadata.MachineName)
+			require.Equal(t, "pre-deploy", entries[0].Metadata.Hook)
+		})
+	}
 }
