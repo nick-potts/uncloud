@@ -37,8 +37,10 @@ func TestServerListCertificates(t *testing.T) {
 			storage := newCertificateStorage(t)
 			raw := json.RawMessage(`{"unknown_issuer_field":true}`)
 			storage.add(t, key, bundle, sans, raw)
-			for _, name := range []string{"certificates/local/app.crt", "certificates/local/app/wrong.crt",
-				"certificates/local/app/app.crt/extra.crt", "pki/authorities/local/root.crt", "ocsp/certificate"} {
+			for _, name := range []string{
+				"certificates/local/app.crt", "certificates/local/app/wrong.crt",
+				"certificates/local/app/app.crt/extra.crt", "pki/authorities/local/root.crt", "ocsp/certificate",
+			} {
 				storage.add(t, name, bundle, sans, raw)
 			}
 
@@ -116,7 +118,7 @@ func TestServerListCertificates_SkipsUnreadableEntries(t *testing.T) {
 				require.NoError(t, os.Symlink("bad.key", path))
 			case "":
 			default:
-				require.NoError(t, os.WriteFile(path, []byte(tt.content), 0600))
+				require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
 			}
 
 			resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
@@ -137,7 +139,7 @@ func TestServerListCertificates_SkipsUnreadableEntries(t *testing.T) {
 
 func TestServerListCertificates_RefusesLegacyInventory(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "Caddyfile"), []byte("{\n storage uncloud\n}"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Caddyfile"), []byte("{\n storage uncloud\n}"), 0o600))
 	_, err := NewServer(NewService(dir), nil).ListCertificates(t.Context(), &emptypb.Empty{})
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 	assert.ErrorContains(t, err, "storage uncloud")
@@ -148,7 +150,7 @@ func TestServerListCertificates_ListErrors(t *testing.T) {
 	resp, err := storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
 	require.NoError(t, err)
 	assert.Empty(t, resp.Certificates)
-	require.NoError(t, os.WriteFile(storage.dir, nil, 0600))
+	require.NoError(t, os.WriteFile(storage.dir, nil, 0o600))
 	_, err = storage.server.ListCertificates(t.Context(), &emptypb.Empty{})
 	assert.Equal(t, codes.Internal, status.Code(err))
 }
@@ -168,11 +170,11 @@ func (s certificateStorage) add(t *testing.T, key string, bundle []byte, sans []
 	meta, err := json.Marshal(certmagic.CertificateResource{SANs: sans, IssuerData: issuerData})
 	require.NoError(t, err)
 	path := filepath.Join(s.dir, key)
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
-	require.NoError(t, os.WriteFile(path, bundle, 0600))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, bundle, 0o600))
 	base := strings.TrimSuffix(path, ".crt")
-	require.NoError(t, os.WriteFile(base+".json", meta, 0600))
-	require.NoError(t, os.WriteFile(base+".key", []byte("private"), 0600))
+	require.NoError(t, os.WriteFile(base+".json", meta, 0o600))
+	require.NoError(t, os.WriteFile(base+".key", []byte("private"), 0o600))
 }
 
 func certificateFixture(t *testing.T, template *x509.Certificate) ([]byte, *x509.Certificate, *x509.Certificate) {

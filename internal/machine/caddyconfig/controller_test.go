@@ -95,7 +95,7 @@ func TestController_GenerateAndLoadCaddyfile(t *testing.T) {
 		const legacy = "{\n storage uncloud\n}"
 		for _, tc := range []struct{ saved, requested string }{{legacy, ""}, {"# saved", legacy}} {
 			controller := testController(t, filepath.Join(t.TempDir(), "missing.sock"))
-			require.NoError(t, os.WriteFile(controller.caddyfilePath, []byte(tc.saved), 0600))
+			require.NoError(t, os.WriteFile(controller.caddyfilePath, []byte(tc.saved), 0o600))
 			ctr := newContainerRecordWithCaddyConfig("caddy", "10.210.0.2", tc.requested, "test-machine-id", time.Now())
 			err := controller.generateAndLoadCaddyfile(t.Context(), []api.Replica{ctr})
 			require.ErrorContains(t, err, "storage uncloud")
@@ -344,7 +344,7 @@ func TestController_GenerateAndLoadCaddyfile(t *testing.T) {
 		const legacy = "{\n storage uncloud\n}"
 		for _, tc := range []struct{ saved, requested string }{{legacy, ""}, {"# saved", legacy}} {
 			controller := testController(t, filepath.Join(t.TempDir(), "missing.sock"))
-			require.NoError(t, os.WriteFile(controller.caddyfilePath, []byte(tc.saved), 0600))
+			require.NoError(t, os.WriteFile(controller.caddyfilePath, []byte(tc.saved), 0o600))
 			ctr := newContainerRecordWithCaddyConfig("caddy", "10.210.0.2", tc.requested, "test-machine-id", time.Now())
 			err := controller.generateAndLoadCaddyfile(t.Context(), []api.Replica{ctr})
 			require.ErrorContains(t, err, "storage uncloud")

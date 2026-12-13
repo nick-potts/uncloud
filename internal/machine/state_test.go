@@ -13,7 +13,7 @@ func TestPeerPreferencesAcrossRestart(t *testing.T) {
 	path := StatePath(t.TempDir())
 	require.NoError(t, os.WriteFile(path, []byte(`{"Network":{"Peers":[
  {"PublicKey":"abcd","Endpoint":"192.0.2.2:51820","AllEndpoints":["192.0.2.1:51820","192.0.2.2:51820"]}
- ]}}`), 0600))
+ ]}}`), 0o600))
 	state, err := ParseState(path)
 	require.NoError(t, err)
 	cfg := state.networkConfig()

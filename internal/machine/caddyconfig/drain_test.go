@@ -49,7 +49,7 @@ func startIngress(t *testing.T) ingressFixture {
 	require.NoError(t, ln.Close())
 	global := fmt.Sprintf("{\n admin unix/%s\n http_port %d\n default_bind 127.0.0.1\n auto_https off\n persist_config off\n}", socket, port)
 	path := filepath.Join(dir, "Caddyfile")
-	require.NoError(t, os.WriteFile(path, []byte(global+"\n"), 0600))
+	require.NoError(t, os.WriteFile(path, []byte(global+"\n"), 0o600))
 	cmd := exec.Command("caddy", "run", "--config", path)
 	cmd.Env = append(os.Environ(), "HOME="+dir, "XDG_DATA_HOME="+dir, "XDG_CONFIG_HOME="+dir)
 	runProcess(t, cmd)
@@ -163,6 +163,7 @@ func (c *rolloutClient) OnMachine(_, _, _ string) api.ContainerOperations { retu
 func (c *rolloutClient) GetDomain(context.Context) (api.ClusterDomain, error) {
 	return api.ClusterDomain{}, api.ErrNotFound
 }
+
 func (c *rolloutClient) CreateContainer(context.Context, string, api.ServiceSpec) (api.CreateContainerResponse, error) {
 	c.creates++
 	return api.CreateContainerResponse{CreateResponse: container.CreateResponse{ID: "green"}, Name: "green"}, nil
@@ -182,6 +183,7 @@ func (c *rolloutClient) WaitContainerHealthy(ctx context.Context, id string, _ a
 	}
 	return nil
 }
+
 func (c *rolloutClient) StopContainer(_ context.Context, id string, _ container.StopOptions) error {
 	if id != "blue" {
 		return fmt.Errorf("unexpected stop %s", id)
@@ -190,6 +192,7 @@ func (c *rolloutClient) StopContainer(_ context.Context, id string, _ container.
 	c.old.Close()
 	return nil
 }
+
 func (c *rolloutClient) RemoveContainer(_ context.Context, id string, _ container.RemoveOptions) error {
 	if id != "blue" {
 		return fmt.Errorf("unexpected removal %s", id)
@@ -201,6 +204,7 @@ func (c *rolloutClient) RemoveContainer(_ context.Context, id string, _ containe
 func (c *rolloutClient) InspectContainer(context.Context, string) (api.MachineServiceContainer, error) {
 	return c.green, nil
 }
+
 func (c *rolloutClient) DrainBackend(ctx context.Context, oldID string, green api.MachineServiceContainer, proxies []string) error {
 	if len(proxies) != 2 || proxies[0] != "east" || proxies[1] != "west" {
 		return fmt.Errorf("wrong ingress owners %v", proxies)

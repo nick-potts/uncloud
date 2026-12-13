@@ -27,14 +27,15 @@ func (c *ingressCluster) DrainBackend(ctx context.Context, req *pb.DrainBackendR
 	if req.OldId != "blue" || req.ReplacementId != "green" || req.ReplacementMachine != "app" {
 		return nil, fmt.Errorf("wrong target %s for %v", id, req)
 	}
-	if id == "west" && c.fault == "vanished" {
-		return &pb.DrainBackendResponse{Outcome: pb.DrainBackendResponse_NO_PROXY}, nil
-	}
-	if id == "west" && c.fault == "missing" {
-		return &pb.DrainBackendResponse{}, nil
-	}
-	if id == "west" && (c.fault == "lost reply" || c.fault == "offline") {
-		return nil, fmt.Errorf("lost reply")
+	if id == "west" {
+		switch c.fault {
+		case "vanished":
+			return &pb.DrainBackendResponse{Outcome: pb.DrainBackendResponse_NO_PROXY}, nil
+		case "missing":
+			return &pb.DrainBackendResponse{}, nil
+		case "lost reply", "offline":
+			return nil, fmt.Errorf("lost reply")
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

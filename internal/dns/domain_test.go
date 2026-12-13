@@ -44,7 +44,7 @@ func TestReservationIsPrivateToThisOperator(t *testing.T) {
 	provider.Close()
 	info, err := os.Stat(filepath.Join(dir, "domain.json"))
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	_, err = Reserve(ctx, dir, provider.URL)
 	require.ErrorIs(t, err, configured)
 	require.Error(t, Set(dir, ""))
@@ -62,7 +62,7 @@ func TestReservationIsPrivateToThisOperator(t *testing.T) {
 func TestInvalidSettingsAreNeverOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "domain.json")
-	require.NoError(t, os.WriteFile(path, []byte("{"), 0600))
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
 	require.Error(t, Set(dir, "apps.test"))
 	_, err := Release(dir)
 	require.Error(t, err)

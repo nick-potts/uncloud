@@ -65,7 +65,7 @@ func Connect(t *testing.T, ctx context.Context, first, second *pb.MachineInfo, a
 	done := make(chan error, 2)
 	for id, s := range map[string]*store.Store{first.Id: a, second.Id: b} {
 		dir := dirs[id]
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "invite"), invite, 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "invite"), invite, 0o600))
 		cmd := exec.Command(bin, "serve", dir)
 		cmd.Stderr = os.Stderr
 		require.NoError(t, cmd.Start())

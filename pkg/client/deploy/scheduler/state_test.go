@@ -14,6 +14,7 @@ type unavailableVolumes struct{ Client }
 func (unavailableVolumes) ListMachines(context.Context, []string) (api.MachineMembersList, error) {
 	return nil, nil
 }
+
 func (unavailableVolumes) ListVolumes(context.Context, *api.VolumeFilter) ([]api.MachineVolume, error) {
 	return nil, errors.New("volume owner offline")
 }

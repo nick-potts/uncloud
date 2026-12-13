@@ -23,6 +23,8 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
+const cachedMachine = "good"
+
 type imageLoader struct {
 	dockerclient.APIClient
 	archive, thin []byte
@@ -36,7 +38,7 @@ func (l imageLoader) ImageLoad(ctx context.Context, r io.Reader, _ ...dockerclie
 	}
 	target := l.machine
 	expected := l.archive
-	if target == "good" {
+	if target == cachedMachine {
 		expected = l.thin
 	}
 	if !bytes.Equal(data, expected) {
@@ -44,7 +46,7 @@ func (l imageLoader) ImageLoad(ctx context.Context, r io.Reader, _ ...dockerclie
 	}
 	reply := `{"stream":"Loaded image: app:latest"}`
 	switch target {
-	case "good":
+	case cachedMachine:
 	case "bad":
 		reply = `{"stream":"Loading"}{"errorDetail":{"message":"disk full"}}`
 	case "broken":
@@ -62,7 +64,7 @@ type imageProbe struct {
 
 func (p imageProbe) PresentImageBlobs(ctx context.Context, req *pb.ImageBlobs) (*pb.ImageBlobs, error) {
 	switch p.machine {
-	case "good":
+	case cachedMachine:
 		if len(req.Digests) != 2 || req.Digests[0] != p.cached {
 			return nil, status.Error(codes.InvalidArgument, "unexpected blob offer")
 		}
@@ -81,7 +83,7 @@ func TestPushImage(t *testing.T) {
 		var buf bytes.Buffer
 		tw := tar.NewWriter(&buf)
 		write := func(name string, data []byte) {
-			require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(data)), Mode: 0644}))
+			require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(data)), Mode: 0o644}))
 			_, err := tw.Write(data)
 			require.NoError(t, err)
 		}
@@ -111,7 +113,7 @@ func TestPushImage(t *testing.T) {
 	t.Setenv("DOCKER_CERT_PATH", "")
 	t.Setenv("DOCKER_API_VERSION", "1.48")
 	conns := &connections{peers: map[string]*grpc.ClientConn{}}
-	for _, id := range []string{"good", "bad", "broken"} {
+	for _, id := range []string{cachedMachine, "bad", "broken"} {
 		service := docker.NewService(imageLoader{archive: archive, thin: save(false), machine: id}, t.TempDir())
 		conns.peers[id] = testConnection(t, func(server *grpc.Server) {
 			pb.RegisterDockerServer(server, imageProbe{docker.NewServer(service, nil, nil, docker.ServerOptions{}), cached.String(), id})
@@ -123,15 +125,15 @@ func TestPushImage(t *testing.T) {
 
 	conns.entry = testConnection(t, func(s *grpc.Server) { pb.RegisterObservationsServer(s, imageCluster{}) })
 	cli := newClient(conns)
-	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{"good"}}))
+	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{cachedMachine}}))
 	err := cli.PushImage(t.Context(), "app:latest", PushImageOptions{AllMachines: true})
 	require.ErrorContains(t, err, "disk full")
 	require.ErrorContains(t, err, "decode Docker load response")
-	require.NotContains(t, err.Error(), "good")
+	require.NotContains(t, err.Error(), cachedMachine)
 	_, err = cli.ListMachines(t.Context(), nil)
 	require.NoError(t, err)
 	require.NoError(t, conns.entry.Close())
-	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{"good"}}))
+	require.NoError(t, cli.PushImage(t.Context(), "app", PushImageOptions{Machines: []string{cachedMachine}}))
 }
 
 type imageEntry struct {
@@ -139,7 +141,7 @@ type imageEntry struct {
 }
 
 func (imageEntry) InspectMachine(context.Context, *emptypb.Empty) (*pb.InspectMachineResponse, error) {
-	return &pb.InspectMachineResponse{Machine: &pb.MachineInfo{Id: "good", Name: "local"}}, nil
+	return &pb.InspectMachineResponse{Machine: &pb.MachineInfo{Id: cachedMachine, Name: "local"}}, nil
 }
 
 type imageCluster struct {
@@ -148,7 +150,7 @@ type imageCluster struct {
 
 func (imageCluster) ListMachines(context.Context, *emptypb.Empty) (*pb.ListMachinesResponse, error) {
 	var resp pb.ListMachinesResponse
-	for _, id := range []string{"good", "bad", "broken"} {
+	for _, id := range []string{cachedMachine, "bad", "broken"} {
 		resp.Machines = append(resp.Machines, &pb.MachineMember{Machine: &pb.MachineInfo{Id: id, Name: id}})
 	}
 	return &resp, nil

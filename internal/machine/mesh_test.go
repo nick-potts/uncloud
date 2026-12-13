@@ -91,8 +91,9 @@ func TestMeshTwoMachines(t *testing.T) {
 	containerFor := func(service string) []api.Replica {
 		return []api.Replica{{ID: "same-id", Image: service + ":v1", ServiceID: "id-" + service, ServiceName: service}}
 	}
+	const privateTemplate = "private-template"
 	local := containerFor("web")
-	local[0].Caddy = "private-template"
+	local[0].Caddy = privateTemplate
 	require.NoError(t, a.PublishContainers(ctx, local))
 	require.NoError(t, b.PublishContainers(ctx, containerFor("jobs")))
 	for _, replica := range []*store.Store{a, b} {
@@ -108,7 +109,7 @@ func TestMeshTwoMachines(t *testing.T) {
 	all, changed, err := b.Containers()
 	require.NoError(t, err)
 	require.Len(t, all, 2)
-	require.True(t, all[0].Caddy == "private-template" || all[1].Caddy == "private-template")
+	require.True(t, all[0].Caddy == privateTemplate || all[1].Caddy == privateTemplate)
 	require.NoError(t, a.PublishContainers(ctx, local))
 	tooLarge := containerFor("jobs")
 	tooLarge[0].Image = strings.Repeat("x", 4<<20)
@@ -138,7 +139,7 @@ func TestMeshTwoMachines(t *testing.T) {
 		require.Len(t, svc.Containers, 1)
 		payload, err := json.Marshal(svc)
 		require.NoError(t, err)
-		require.NotContains(t, string(payload), "private-template")
+		require.NotContains(t, string(payload), privateTemplate)
 		if svc.Name == "web" {
 			require.True(t, svc.Containers[0].CustomIngress)
 			require.Equal(t, first.Id, svc.Containers[0].MachineId)

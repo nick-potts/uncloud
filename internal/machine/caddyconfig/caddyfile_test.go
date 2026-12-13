@@ -1025,8 +1025,10 @@ func newContainerRecord(ctr api.ServiceContainer, machineID string) api.Replica 
 }
 
 func newContainerRecordWithCaddyConfig(serviceName, ip, caddyConfig, machineID string, created time.Time) api.Replica {
-	return api.Replica{MachineID: machineID, ID: serviceName + "-" + ip, ServiceName: serviceName,
-		IP: netip.MustParseAddr(ip), Caddy: strings.TrimSpace(caddyConfig), Created: created.UTC(), Running: true, Healthy: true, Accepting: true}
+	return api.Replica{
+		MachineID: machineID, ID: serviceName + "-" + ip, ServiceName: serviceName,
+		IP: netip.MustParseAddr(ip), Caddy: strings.TrimSpace(caddyConfig), Created: created.UTC(), Running: true, Healthy: true, Accepting: true,
+	}
 }
 
 func newContainerRecordWithPorts(serviceName, ip string, ports []string, machineID string) api.Replica {

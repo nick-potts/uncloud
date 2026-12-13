@@ -93,7 +93,7 @@ func TestWaypostContextUsesFirstLegacyEntry(t *testing.T) {
     connections:
       - unix: /run/dev.sock
 `
-	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := NewFromFile(path)
