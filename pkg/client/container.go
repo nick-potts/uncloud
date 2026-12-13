@@ -3,10 +3,8 @@ package client
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/docker/compose/v2/pkg/progress"
 	"github.com/docker/docker/api/types/container"
@@ -19,34 +17,45 @@ import (
 	"github.com/psviderski/uncloud/pkg/api"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// TODO: format container and machine IDs in 'Container %s on %s' events as bold.
-//  Consider formatting containers as <service_name>/<short-container-id>.
-
-// CreateContainer creates a new container for the given service on the specified machine.
-func (cli *Client) CreateContainer(
-	ctx context.Context, serviceID string, spec api.ServiceSpec, machineID string,
-) (api.CreateContainerResponse, error) {
-	return cli.createServiceContainerWithPull(ctx, serviceID, spec, machineID, pb.CreateServiceContainerRequest_SERVICE)
+type containerOwner struct {
+	*Client
+	machineID   string
+	machineName string
+	serviceName string
 }
 
-// CreatePreDeployHookContainer creates a one-shot container for a pre-deploy hook for the given service
-// on the specified machine.
-func (cli *Client) CreatePreDeployHookContainer(
-	ctx context.Context, serviceID string, spec api.ServiceSpec, machineID string,
+// OnMachine sends container operations to the machine selected by the deployment plan.
+// The machine and service names are only used to display progress.
+func (cli *Client) OnMachine(machineID, machineName, serviceName string) api.ContainerOperations {
+	return containerOwner{
+		Client:      cli,
+		machineID:   machineID,
+		machineName: machineName,
+		serviceName: serviceName,
+	}
+}
+
+func (cli containerOwner) CreateContainer(
+	ctx context.Context, serviceID string, spec api.ServiceSpec,
 ) (api.CreateContainerResponse, error) {
-	return cli.createServiceContainerWithPull(
-		ctx, serviceID, spec, machineID, pb.CreateServiceContainerRequest_PRE_DEPLOY)
+	return cli.createServiceContainerWithPull(ctx, serviceID, spec, pb.CreateServiceContainerRequest_SERVICE)
+}
+
+func (cli containerOwner) CreatePreDeployHookContainer(
+	ctx context.Context, serviceID string, spec api.ServiceSpec,
+) (api.CreateContainerResponse, error) {
+	return cli.createServiceContainerWithPull(ctx, serviceID, spec, pb.CreateServiceContainerRequest_PRE_DEPLOY)
 }
 
 // createServiceContainerWithPull creates a regular or deployment hook container for the service
 // on the specified machine, pulling the image if needed.
-func (cli *Client) createServiceContainerWithPull(
+func (cli containerOwner) createServiceContainerWithPull(
 	ctx context.Context,
 	serviceID string,
 	spec api.ServiceSpec,
-	machineID string,
 	containerType pb.CreateServiceContainerRequest_ContainerType,
 ) (api.CreateContainerResponse, error) {
 	var resp api.CreateContainerResponse
@@ -54,12 +63,6 @@ func (cli *Client) createServiceContainerWithPull(
 	spec = spec.SetDefaults()
 	if err := spec.Validate(); err != nil {
 		return resp, fmt.Errorf("invalid service spec: %w", err)
-	}
-	// TODO: validate spec.Name is consistent with serviceID if this is not the first container in the service.
-
-	machine, err := cli.InspectMachine(ctx, machineID)
-	if err != nil {
-		return resp, fmt.Errorf("inspect machine '%s': %w", machineID, err)
 	}
 
 	suffix, err := secret.RandomAlphaNumeric(4)
@@ -73,15 +76,14 @@ func (cli *Client) createServiceContainerWithPull(
 	}
 	resp.Name = containerName
 
-	// Proxy Docker gRPC requests to the selected machine.
-	ctx = ProxySingleMachineContext(ctx, machine.Machine.Id)
+	ctx = MachineContext(ctx, cli.machineID)
 
 	pw := progress.ContextWriter(ctx)
-	eventID := cliprogress.NewContainerEventID(ctx, containerName, machine.Machine.Name)
+	eventID := cliprogress.NewContainerEventID(ctx, containerName, cli.machineName)
 	pw.Event(progress.CreatingEvent(eventID))
 
 	if spec.Container.PullPolicy == api.PullPolicyAlways {
-		if err = cli.pullImageWithProgress(ctx, spec.Container.Image, machine.Machine.Name, eventID); err != nil {
+		if err = cli.pullImageWithProgress(ctx, spec.Container.Image, cli.machineName, eventID); err != nil {
 			return resp, err
 		}
 	}
@@ -113,7 +115,7 @@ func (cli *Client) createServiceContainerWithPull(
 		}
 
 		// Pull the missing image and create the container again.
-		if err = cli.pullImageWithProgress(ctx, spec.Container.Image, machine.Machine.Name, eventID); err != nil {
+		if err = cli.pullImageWithProgress(ctx, spec.Container.Image, cli.machineName, eventID); err != nil {
 			return resp, err
 		}
 		if grpcResp, err = cli.Docker.GRPCClient.CreateServiceContainer(ctx, req); err != nil {
@@ -146,49 +148,23 @@ func (cli *Client) pullImageWithProgress(ctx context.Context, image, machineName
 		opts.RegistryAuth = encodedAuth
 	}
 
-	pullCh, err := cli.Docker.PullImage(ctx, image, opts)
+	err := cli.Docker.PullImage(ctx, image, opts, func(msg jsonmessage.JSONMessage) {
+		if e := toPullProgressEvent(msg); e != nil {
+			e.ID = fmt.Sprintf("%s on %s", e.ID, machineName)
+			e.ParentID = eventID
+			pw.Event(*e)
+		}
+	})
 	if err != nil {
-		statusErr := status.Convert(err)
+		message := status.Convert(err).Message()
 		pw.Event(progress.Event{
 			ID:         eventID,
 			ParentID:   parentEventID,
 			Text:       "Error",
 			Status:     progress.Error,
-			StatusText: statusErr.Message(),
+			StatusText: message,
 		})
-		return fmt.Errorf("pull image: %w", errors.New(statusErr.Message()))
-	}
-
-	// Wait for pull to complete by reading all progress messages and converting them to events.
-	for msg := range pullCh {
-		if msg.Err != nil {
-			err = msg.Err
-		} else {
-			if msg.Message.Error != nil {
-				err = errors.New(msg.Message.Error.Message)
-			}
-		}
-		if err != nil {
-			statusErr := status.Convert(err)
-			pw.Event(progress.Event{
-				ID:         eventID,
-				ParentID:   parentEventID,
-				Text:       "Error",
-				Status:     progress.Error,
-				StatusText: statusErr.Message(),
-			})
-			return fmt.Errorf("pull image: %w", errors.New(statusErr.Message()))
-		}
-
-		// TODO: add like in compose: --quiet-pull Pull without printing progress information
-		e := toPullProgressEvent(msg.Message)
-		if e != nil {
-			e.ID = fmt.Sprintf("%s on %s", e.ID, machineName)
-			e.ParentID = eventID
-			// Grand children events are not printed by the tty progress writer but they are still required
-			// to calculate the progress line of their parent.
-			pw.Event(*e)
-		}
+		return fmt.Errorf("pull image: %s", message)
 	}
 	pw.Event(progress.Event{
 		ID:         eventID,
@@ -246,114 +222,57 @@ func toPullProgressEvent(jm jsonmessage.JSONMessage) *progress.Event {
 	}
 }
 
-// InspectContainer returns the information about the specified container within the service.
-// containerNameOrID can be name, full ID, or ID prefix of the container.
-func (cli *Client) InspectContainer(
-	ctx context.Context, serviceNameOrID, containerNameOrID string,
-) (api.MachineServiceContainer, error) {
-	svc, err := cli.InspectService(ctx, serviceNameOrID)
-	if err != nil {
-		return api.MachineServiceContainer{}, fmt.Errorf("inspect service: %w", err)
-	}
-
-	return svc.FindContainer(containerNameOrID)
+func (cli containerOwner) InspectContainer(ctx context.Context, id string) (api.MachineServiceContainer, error) {
+	ctr, err := cli.Docker.InspectServiceContainer(MachineContext(ctx, cli.machineID), id)
+	return api.MachineServiceContainer{
+		MachineID:   cli.machineID,
+		MachineName: cli.machineName,
+		Container:   ctr,
+	}, err
 }
 
-// containerOperationContext holds the context needed to perform an operation on a container.
-type containerOperationContext struct {
-	ctx         context.Context
-	containerID string
-	eventID     string
+func (cli containerOwner) target(ctx context.Context, id string) (context.Context, string) {
+	eventID := cliprogress.ContainerEventID(ctx, cli.serviceName, id, cli.machineName)
+	return MachineContext(ctx, cli.machineID), eventID
 }
 
-// resolveContainerOperation resolves a container by name/ID and prepares the context for an operation.
-func (cli *Client) resolveContainerOperation(
-	ctx context.Context, serviceNameOrID, containerNameOrID string,
-) (containerOperationContext, error) {
-	ctr, err := cli.InspectContainer(ctx, serviceNameOrID, containerNameOrID)
-	if err != nil {
-		return containerOperationContext{}, err
-	}
-
-	eventID := cliprogress.ContainerEventID(ctx, ctr.Container.ServiceSpec.Name, ctr.Container.ID, ctr.MachineName)
-	return containerOperationContext{
-		ctx:         ProxySingleMachineContext(ctx, ctr.MachineID),
-		containerID: ctr.Container.ID,
-		eventID:     eventID,
-	}, nil
-}
-
-// StartContainer starts the specified container within the service.
-func (cli *Client) StartContainer(ctx context.Context, serviceNameOrID, containerNameOrID string) error {
-	op, err := cli.resolveContainerOperation(ctx, serviceNameOrID, containerNameOrID)
-	if err != nil {
+func (cli containerOwner) StartContainer(ctx context.Context, id string) error {
+	ctx, event := cli.target(ctx, id)
+	pw := progress.ContextWriter(ctx)
+	pw.Event(progress.StartingEvent(event))
+	if err := cli.Docker.StartContainer(ctx, id, container.StartOptions{}); err != nil {
 		return err
 	}
-
-	pw := progress.ContextWriter(op.ctx)
-	pw.Event(progress.StartingEvent(op.eventID))
-	if err = cli.Docker.StartContainer(op.ctx, op.containerID, container.StartOptions{}); err != nil {
-		return err
-	}
-	pw.Event(progress.StartedEvent(op.eventID))
-
+	pw.Event(progress.StartedEvent(event))
 	return nil
 }
 
-// StopContainer stops the specified container within the service.
-//
-//nolint:dupl // Structurally similar to RemoveContainer but performs a different operation.
-func (cli *Client) StopContainer(
-	ctx context.Context, serviceNameOrID, containerNameOrID string, opts container.StopOptions,
-) error {
-	op, err := cli.resolveContainerOperation(ctx, serviceNameOrID, containerNameOrID)
-	if err != nil {
+func (cli containerOwner) StopContainer(ctx context.Context, id string, opts container.StopOptions) error {
+	ctx, event := cli.target(ctx, id)
+	pw := progress.ContextWriter(ctx)
+	pw.Event(progress.StoppingEvent(event))
+	if err := cli.Docker.StopContainer(ctx, id, opts); err != nil {
 		return err
 	}
-
-	pw := progress.ContextWriter(op.ctx)
-	pw.Event(progress.StoppingEvent(op.eventID))
-	if err = cli.Docker.StopContainer(op.ctx, op.containerID, opts); err != nil {
-		return err
-	}
-	pw.Event(progress.StoppedEvent(op.eventID))
-
+	pw.Event(progress.StoppedEvent(event))
 	return nil
 }
 
-// RemoveContainer removes the specified container within the service.
-//
-//nolint:dupl // Structurally similar to StopContainer but performs a different operation.
-func (cli *Client) RemoveContainer(
-	ctx context.Context, serviceNameOrID, containerNameOrID string, opts container.RemoveOptions,
-) error {
-	op, err := cli.resolveContainerOperation(ctx, serviceNameOrID, containerNameOrID)
-	if err != nil {
+func (cli containerOwner) RemoveContainer(ctx context.Context, id string, opts container.RemoveOptions) error {
+	ctx, event := cli.target(ctx, id)
+	pw := progress.ContextWriter(ctx)
+	pw.Event(progress.RemovingEvent(event))
+	if err := cli.Docker.RemoveServiceContainer(ctx, id, opts); err != nil {
 		return err
 	}
-
-	pw := progress.ContextWriter(op.ctx)
-
-	pw.Event(progress.RemovingEvent(op.eventID))
-	if err = cli.Docker.RemoveServiceContainer(op.ctx, op.containerID, opts); err != nil {
-		return err
-	}
-	pw.Event(progress.RemovedEvent(op.eventID))
-
+	pw.Event(progress.RemovedEvent(event))
 	return nil
 }
 
-// UpdateContainer updates the requested properties of the container within the service in place without recreating it.
-func (cli *Client) UpdateContainer(
-	ctx context.Context, serviceNameOrID, containerNameOrID string, opts api.UpdateContainerOptions,
-) error {
-	op, err := cli.resolveContainerOperation(ctx, serviceNameOrID, containerNameOrID)
-	if err != nil {
-		return err
-	}
-
+func (cli containerOwner) UpdateContainer(ctx context.Context, id string, opts api.UpdateContainerOptions) error {
+	ctx, event := cli.target(ctx, id)
 	req := &pb.UpdateServiceContainerRequest{
-		Id:                op.containerID,
+		Id:                id,
 		Cpu:               opts.CPU,
 		Memory:            opts.Memory,
 		MemoryReservation: opts.MemoryReservation,
@@ -362,16 +281,16 @@ func (cli *Client) UpdateContainer(
 		req.ServiceLabels = &pb.Labels{Labels: *opts.ServiceLabels}
 	}
 
-	pw := progress.ContextWriter(op.ctx)
-	pw.Event(progress.NewEvent(op.eventID, progress.Working, "Updating"))
-	if _, err = cli.Docker.GRPCClient.UpdateServiceContainer(op.ctx, req); err != nil {
-		pw.Event(progress.ErrorEvent(op.eventID))
+	pw := progress.ContextWriter(ctx)
+	pw.Event(progress.NewEvent(event, progress.Working, "Updating"))
+	if _, err := cli.Docker.GRPCClient.UpdateServiceContainer(ctx, req); err != nil {
+		pw.Event(progress.ErrorEvent(event))
 		if status.Code(err) == codes.NotFound {
 			return api.ErrNotFound
 		}
 		return err
 	}
-	pw.Event(progress.NewEvent(op.eventID, progress.Done, "Updated"))
+	pw.Event(progress.NewEvent(event, progress.Done, "Updated"))
 
 	return nil
 }
@@ -381,34 +300,23 @@ func (cli *Client) UpdateContainer(
 func (cli *Client) ExecContainer(
 	ctx context.Context, serviceNameOrID, containerNameOrID string, execOpts api.ExecOptions,
 ) (int, error) {
+	service, err := cli.InspectService(ctx, serviceNameOrID)
+	if err != nil {
+		return -1, fmt.Errorf("inspect service: %w", err)
+	}
 	var ctr api.MachineServiceContainer
-
-	if containerNameOrID == "" {
-		// Find the first (random) container in the service
-		service, err := cli.InspectService(ctx, serviceNameOrID)
-		if err != nil {
-			return -1, fmt.Errorf("inspect service: %w", err)
-		}
-		if len(service.Containers) == 0 {
-			return -1, fmt.Errorf("no containers found in service %s", serviceNameOrID)
-		}
-		ctr = service.Containers[0]
-	} else {
-		// Find the specific container
-		var err error
-		ctr, err = cli.InspectContainer(ctx, serviceNameOrID, containerNameOrID)
+	if containerNameOrID != "" {
+		ctr, err = service.FindContainer(containerNameOrID)
 		if err != nil {
 			return -1, fmt.Errorf("inspect container: %w", err)
 		}
+	} else if len(service.Containers) > 0 {
+		ctr = service.Containers[0]
+	} else {
+		return -1, fmt.Errorf("no containers found in service %s", serviceNameOrID)
 	}
 
-	machine, err := cli.InspectMachine(ctx, ctr.MachineID)
-	if err != nil {
-		return -1, fmt.Errorf("inspect machine '%s': %w", ctr.MachineID, err)
-	}
-
-	// Proxy Docker gRPC requests to the machine hosting the container
-	ctx = ProxySingleMachineContext(ctx, machine.Machine.Id)
+	ctx = MachineContext(ctx, ctr.MachineID)
 
 	// Execute the command in the container
 	exitCode, err := cli.Docker.ExecContainer(ctx, machinedocker.ExecConfig{
@@ -422,149 +330,36 @@ func (cli *Client) ExecContainer(
 	return exitCode, nil
 }
 
-// WaitContainerHealthy polls the container until it is considered running and healthy.
-//
-// For containers without a health check, it waits for the monitor period and then verifies the container
-// is still running and not restarting.
-//
-// For containers with a health check, it waits until Docker reports healthy or unhealthy. During the monitor period,
-// unhealthy status is treated as retryable (the container may be recovering from a transient crash).
-// After the monitor period, unhealthy becomes a permanent failure.
-func (cli *Client) WaitContainerHealthy(
-	ctx context.Context, serviceNameOrID, containerNameOrID string, opts api.WaitContainerHealthyOptions,
-) error {
-	// First inspect to get container info, machine name, and health check config.
-	mc, err := cli.InspectContainer(ctx, serviceNameOrID, containerNameOrID)
+// WaitForExit returns the exit code of a one-shot container on its owner.
+func (cli containerOwner) WaitForExit(ctx context.Context, id string) (int64, error) {
+	exit, err := cli.Docker.GRPCClient.WaitForExit(MachineContext(ctx, cli.machineID), wrapperspb.String(id))
 	if err != nil {
-		return fmt.Errorf("inspect container: %w", err)
+		return 0, err
 	}
+	return exit.Value, nil
+}
 
-	machine, err := cli.InspectMachine(ctx, mc.MachineID)
-	if err != nil {
-		return fmt.Errorf("inspect machine '%s': %w", mc.MachineID, err)
+// WaitContainerHealthy asks the owner to observe Docker until the deployment can advance.
+func (cli containerOwner) WaitContainerHealthy(
+	ctx context.Context, id string, opts api.WaitContainerHealthyOptions,
+) error {
+	ctx, event := cli.target(ctx, id)
+	monitor := api.DefaultHealthMonitorPeriod
+	if opts.MonitorPeriod != nil {
+		monitor = *opts.MonitorPeriod
 	}
 
 	pw := progress.ContextWriter(ctx)
-	eventID := cliprogress.ContainerEventID(ctx, mc.Container.ServiceSpec.Name, mc.Container.ID, machine.Machine.Name)
-
-	var monitor time.Duration
-	if opts.MonitorPeriod == nil {
-		monitor = api.DefaultHealthMonitorPeriod
-	} else {
-		monitor = *opts.MonitorPeriod
+	pw.Event(progress.NewEvent(event, progress.Working, "Monitoring"))
+	_, err := cli.Docker.GRPCClient.WaitHealthy(ctx, &pb.HealthRequest{
+		Id:           id,
+		MonitorNanos: int64(monitor),
+	})
+	if err != nil {
+		pw.Event(progress.ErrorMessageEvent(event, err.Error()))
+		return err
 	}
-	pw.Event(progress.NewEvent(eventID, progress.Working, fmt.Sprintf("Monitoring (%s)", monitor)))
+	pw.Event(progress.Healthy(event))
 
-	// For containers without a health check, just wait for the monitor period and then check the container
-	// is still running and not restarting.
-	if !mc.Container.HasHealthcheck() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(monitor):
-		}
-
-		mc, err := cli.InspectContainer(ctx, serviceNameOrID, containerNameOrID)
-		if err != nil {
-			return fmt.Errorf("inspect container: %w", err)
-		}
-
-		if mc.Container.Healthy() {
-			pw.Event(progress.RunningEvent(eventID))
-			return nil
-		}
-
-		humanState, _ := mc.Container.HumanState()
-		pw.Event(progress.ErrorMessageEvent(eventID, fmt.Sprintf("Unhealthy (%s)", humanState)))
-
-		if mc.Container.State.Restarting {
-			return fmt.Errorf("container is restarting after monitor period (%s): exit_code=%d",
-				monitor, mc.Container.State.ExitCode)
-		}
-		return fmt.Errorf("container is unhealthy after monitor period (%s): %s", monitor, humanState)
-	}
-
-	// For containers with a health check, wait until Docker reports healthy or unhealthy.
-	mctx := ProxySingleMachineContext(ctx, machine.Machine.Id)
-	mctx, cancel := context.WithTimeout(mctx, healthcheckTimeout(mc.Container.Config.Healthcheck))
-	defer cancel()
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	monitorDeadline := time.Now().Add(monitor)
-
-	for {
-		select {
-		case <-mctx.Done():
-			return mctx.Err()
-		case <-ticker.C:
-			ctr, err := cli.Docker.InspectServiceContainer(mctx, mc.Container.ID)
-			if err != nil {
-				pw.Event(progress.NewEvent(eventID, progress.Working,
-					fmt.Sprintf("Health checking (failed to inspect container: %v)", err)))
-				continue
-			}
-
-			// Reset the event status if previous inspect failed.
-			eventStatus := fmt.Sprintf("Monitoring (%s)", monitor)
-			if time.Now().After(monitorDeadline) {
-				// TODO: provide more details about running checks or waiting so the user can see what's going on.
-				eventStatus = "Health checking"
-			}
-			pw.Event(progress.NewEvent(eventID, progress.Working, eventStatus))
-
-			if ctr.Healthy() {
-				pw.Event(progress.Healthy(eventID))
-				return nil
-			}
-			if time.Now().Before(monitorDeadline) {
-				continue
-			}
-
-			if ctr.State.Health.Status == container.Unhealthy {
-				humanState, _ := ctr.HumanState()
-				pw.Event(progress.ErrorMessageEvent(eventID, fmt.Sprintf("Unhealthy (%s)", humanState)))
-
-				if ctr.State.Restarting {
-					return fmt.Errorf("container is restarting after monitor period (%s): exit_code=%d",
-						monitor, ctr.State.ExitCode)
-				}
-				return fmt.Errorf("container is unhealthy after monitor period (%s): %s", monitor, humanState)
-			}
-		}
-	}
-}
-
-const (
-	// defaultDockerHealthcheckInterval is the default Docker interval between health check runs.
-	defaultDockerHealthcheckInterval = 30 * time.Second
-	// defaultDockerHealthcheckTimeout is the default Docker timeout for each health check run.
-	defaultDockerHealthcheckTimeout = 30 * time.Second
-	// defaultDockerHealthcheckRetries is the default Docker number of consecutive failures needed
-	// to consider the container unhealthy.
-	defaultDockerHealthcheckRetries = 3
-)
-
-// healthcheckTimeout computes the maximum time to wait for a container to become healthy based on
-// its health check config. This is the worst case timeout to stop polling in case something goes wrong and Docker
-// doesn't report the container as unhealthy after it should.
-func healthcheckTimeout(hc *container.HealthConfig) time.Duration {
-	if hc == nil {
-		return 0
-	}
-
-	interval := hc.Interval
-	if interval <= 0 {
-		interval = defaultDockerHealthcheckInterval
-	}
-	timeout := hc.Timeout
-	if timeout <= 0 {
-		timeout = defaultDockerHealthcheckTimeout
-	}
-	retries := hc.Retries
-	if retries <= 0 {
-		retries = defaultDockerHealthcheckRetries
-	}
-
-	// 5s is a buffer to account for scheduling delays.
-	return hc.StartPeriod + time.Duration(retries)*(interval+timeout) + 5*time.Second
+	return nil
 }

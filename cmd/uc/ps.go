@@ -187,33 +187,25 @@ func printContainers(containers []containerInfo) error {
 }
 
 func collectContainers(ctx context.Context, cli *client.Client) ([]containerInfo, error) {
-	listCtx := client.ProxyMachinesContext(ctx, nil)
-
-	// List all service containers across all machines in the cluster.
-	machineContainers, err := cli.Docker.ListServiceContainers(
-		listCtx, "", container.ListOptions{All: true},
-	)
+	machineContainers, err := cli.ServiceContainers(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list service containers: %w", err)
 	}
 
+	return containerRows(machineContainers)
+}
+
+func containerRows(machineContainers []api.Result[[]api.ServiceContainer]) ([]containerInfo, error) {
 	var containers []containerInfo
 	for _, msc := range machineContainers {
-		// NOTE: Metadata should never be nil in practice. This is legacy fallback that will be removed.
-		if msc.Metadata == nil {
-			tui.PrintWarning("metadata is missing in response from unknown server")
-			continue
-		}
-
-		machineName := msc.Metadata.MachineName
-
-		if err := msc.Metadata.Err(); err != nil {
+		machineName := msc.Machine.Name
+		if err := msc.Err; err != nil {
 			tui.PrintWarning(fmt.Sprintf("failed to list service containers on machine %s: %s",
 				machineName, err))
 			continue
 		}
 
-		for _, ctr := range append(msc.Containers, msc.HookContainers...) {
+		for _, ctr := range msc.Value {
 			if ctr.Container.State == nil || ctr.Container.Config == nil {
 				continue
 			}

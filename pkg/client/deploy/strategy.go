@@ -1,7 +1,9 @@
 package deploy
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 
@@ -12,434 +14,323 @@ import (
 	"github.com/psviderski/uncloud/pkg/client/operation"
 )
 
-// Strategy defines how a service should be deployed or updated. Different implementations can provide various
-// deployment patterns such as rolling updates, blue/green deployments, etc.
-type Strategy interface {
-	// Type returns the type of the deployment strategy, e.g. "rolling", "blue-green".
-	Type() string
-	// Plan returns the operation to reconcile the service to the desired state.
-	// If the service does not exist (new deployment), svc will be nil. state provides the current and planned state
-	// of the cluster for scheduling decisions.
-	Plan(state *scheduler.ClusterState, svc *api.Service, spec api.ServiceSpec) (ServicePlan, error)
-}
-
-// RollingStrategy implements a rolling update deployment pattern where containers are updated one at a time
-// to minimize service disruption.
-type RollingStrategy struct {
+// Options controls how a rolling deployment replaces containers.
+type Options struct {
 	// ForceRecreate indicates whether all containers should be recreated during the deployment,
 	// regardless of whether their specifications have changed.
 	ForceRecreate bool
 	// SkipHealthMonitor skips the monitoring period and health checks for faster emergency deployments.
 	SkipHealthMonitor bool
-
-	// state is the current and planned state of the cluster used for scheduling decisions.
-	state *scheduler.ClusterState
 }
 
-func (s *RollingStrategy) Type() string {
-	return "rolling"
-}
-
-func (s *RollingStrategy) Plan(state *scheduler.ClusterState, svc *api.Service, spec api.ServiceSpec) (ServicePlan, error) {
-	if state == nil {
-		return ServicePlan{}, fmt.Errorf("cluster state must be provided")
-	}
-	s.state = state
-
-	// We can assume that the spec is valid at this point because it has been validated by the deployment.
-	switch spec.Mode {
-	case api.ServiceModeReplicated:
-		return s.planReplicated(svc, spec)
-	case api.ServiceModeGlobal:
-		return s.planGlobal(svc, spec)
-	default:
+func (opts Options) plan(state *scheduler.ClusterState, svc *api.Service, spec api.ServiceSpec) (ServicePlan, error) {
+	if spec.Mode != api.ServiceModeReplicated && spec.Mode != api.ServiceModeGlobal {
 		return ServicePlan{}, fmt.Errorf("unsupported service mode: '%s'", spec.Mode)
 	}
-}
 
-// planReplicated creates a plan for a replicated service deployment.
-// For replicated services, we want to maintain a specific number of containers (replicas) across the available machines
-// in the cluster.
-// TODO: schedule containers only on machines that contain the image if pull policy is set to 'never'.
-func (s *RollingStrategy) planReplicated(svc *api.Service, spec api.ServiceSpec) (ServicePlan, error) {
 	plan, err := newEmptyServicePlan(svc, spec)
 	if err != nil {
 		return plan, err
 	}
-
-	// Build a machine ID to name map from the cluster state to resolve IDs for operations.
-	machineNames := make(map[string]string, len(s.state.Machines))
-	for _, m := range s.state.Machines {
-		machineNames[m.Info.Id] = m.Info.Name
-	}
-
-	sched := scheduler.NewServiceScheduler(s.state, spec)
-	// TODO: return a detailed report on required constraints and which ones are satisfied?
-	availableMachines, err := sched.EligibleMachines()
+	machines, err := state.EligibleMachines(spec.Placement, spec.MountedDockerVolumes())
 	if err != nil {
 		return plan, err
 	}
 
-	var matchedMachines []*pb.MachineInfo
-	for _, m := range availableMachines {
-		matchedMachines = append(matchedMachines, m.Info)
+	var containers []api.MachineServiceContainer
+	if svc != nil {
+		containers = svc.Containers
 	}
 
-	// Randomise the order of machines to avoid always deploying to the same machines first.
-	rand.Shuffle(len(matchedMachines), func(i, j int) {
-		matchedMachines[i], matchedMachines[j] = matchedMachines[j], matchedMachines[i]
+	// Each placement takes the containers it needs. Remove any leftovers, including
+	// containers on machines that no longer match the placement.
+	var remaining map[string][]api.ServiceContainer
+	if spec.Mode == api.ServiceModeReplicated {
+		remaining = opts.planReplicated(&plan, containers, machines)
+	} else {
+		remaining = containersByMachine(containers)
+		for _, m := range machines {
+			opts.planGlobal(&plan, m.Info, remaining[m.Info.Id])
+			delete(remaining, m.Info.Id)
+		}
+	}
+
+	machineNames := make(map[string]string, len(state.Machines))
+	for _, m := range state.Machines {
+		machineNames[m.Info.Id] = m.Info.Name
+	}
+	for machineID, leftovers := range remaining {
+		for _, c := range leftovers {
+			plan.remove(machineID, machineNames[machineID], c)
+		}
+	}
+
+	if err := plan.assignReplacements(containers, state); err != nil {
+		return plan, err
+	}
+	if ops := plan.preDeployOperations(state, svc); len(ops) > 0 {
+		plan.Operations = append(ops, plan.Operations...)
+	}
+	return plan, nil
+}
+
+// assignReplacements finds the replica that must be ready before removing each healthy container.
+func (plan *ServicePlan) assignReplacements(
+	containers []api.MachineServiceContainer, state *scheduler.ClusterState,
+) error {
+	if plan.IsNewService && plan.Spec.Name != api.CaddyServiceName {
+		return nil
+	}
+
+	// Start with the existing containers that will stay in service for the whole deployment.
+	retiring := plan.retiringContainerIDs()
+	backends := make(map[string]*operation.Backend)
+	var lastBackend *operation.Backend
+	for _, c := range containers {
+		if retiring[c.Container.ID] {
+			continue
+		}
+		lastBackend = &operation.Backend{
+			MachineID:   c.MachineID,
+			MachineName: c.MachineName,
+			ID:          c.Container.ID,
+			Spec:        plan.Spec,
+			Proxies:     state.Proxies,
+		}
+		backends[c.MachineID] = lastBackend
+	}
+
+	// A removal can use the result of an earlier run, but never a later one.
+	for _, op := range plan.Operations {
+		switch op := op.(type) {
+		case *operation.RunContainerOperation:
+			op.Result.Proxies = state.Proxies
+			lastBackend = &op.Result
+			backends[op.MachineID] = lastBackend
+		case *operation.RemoveContainerOperation:
+			if !op.Container.Healthy() {
+				continue
+			}
+			op.Replacement = cmp.Or(backends[op.MachineID], lastBackend)
+			if op.Replacement == nil {
+				return fmt.Errorf("no replacement for healthy container %s", op.Container.ID)
+			}
+		}
+	}
+
+	if plan.Spec.Name == api.CaddyServiceName {
+		// Subsequent services use the Caddy instances left by this plan.
+		state.Proxies = slices.Sorted(maps.Keys(backends))
+
+		// Grant once for the whole placement before the first Caddy starts.
+		// An interrupted deploy keeps that intent until the next deployment.
+		var ids, names []string
+		if plan.Spec.SharesCaddyCertificates() {
+			ids = state.Proxies
+			for _, id := range ids {
+				name, _ := state.MachineName(id)
+				names = append(names, name)
+			}
+		}
+		for _, machine := range state.Machines {
+			if machine.Info.CaddyIngress != slices.Contains(ids, machine.Info.Id) {
+				op := &operation.SetCaddyIngress{MachineIDs: ids, MachineNames: names}
+				plan.Operations = append([]operation.Operation{op}, plan.Operations...)
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (plan *ServicePlan) retiringContainerIDs() map[string]bool {
+	ids := make(map[string]bool)
+	for _, op := range plan.Operations {
+		switch op := op.(type) {
+		case *operation.RemoveContainerOperation:
+			ids[op.Container.ID] = true
+		case *operation.RunContainerOperation:
+			if op.Replaces != nil {
+				ids[op.Replaces.ID] = true
+			}
+		}
+	}
+	return ids
+}
+
+func containersByMachine(containers []api.MachineServiceContainer) map[string][]api.ServiceContainer {
+	byMachine := make(map[string][]api.ServiceContainer)
+	for _, c := range containers {
+		byMachine[c.MachineID] = append(byMachine[c.MachineID], c.Container)
+	}
+	return byMachine
+}
+
+// planReplicated spreads replicas across eligible machines and returns the containers left over.
+func (opts Options) planReplicated(
+	plan *ServicePlan, containers []api.MachineServiceContainer, machines []*scheduler.Machine,
+) map[string][]api.ServiceContainer {
+	// Randomise the order of machines with equal preference.
+	rand.Shuffle(len(machines), func(i, j int) {
+		machines[i], machines[j] = machines[j], machines[i]
 	})
 
-	// Organise existing containers by machine.
-	containersOnMachine := make(map[string][]api.ServiceContainer)
-	reusableContainersOnMachine := make(map[string]int)
-	containerSpecStatuses := make(map[string]ContainerSpecStatus)
-	if svc != nil {
-		for _, c := range svc.Containers {
-			if !c.Container.State.Running || c.Container.State.Paused {
-				// Skip containers that are not running.
-				continue
-			}
-
-			var status ContainerSpecStatus
-			if s.ForceRecreate {
-				status = ContainerNeedsRecreate
-			} else {
-				status = EvalContainerChange(c.Container, spec)
-			}
-			containerSpecStatuses[c.Container.ID] = status
-
-			if status != ContainerNeedsRecreate {
-				reusableContainersOnMachine[c.MachineID] += 1
-			}
-		}
-
-		// Sort containers such that running containers with the desired spec or that can be updated in place to
-		// the desired spec are first.
-		// TODO: consider ranking up-to-date containers above ones that need an in-place update (here, when sorting
-		//  machines, and in reconcileGlobalContainer) to avoid updating a container while removing an up-to-date one.
-		isReusable := func(c api.MachineServiceContainer) bool {
-			// Not running containers have no status.
-			status, ok := containerSpecStatuses[c.Container.ID]
-			return ok && status != ContainerNeedsRecreate
-		}
-		slices.SortFunc(svc.Containers, func(c1, c2 api.MachineServiceContainer) int {
-			r1, r2 := isReusable(c1), isReusable(c2)
-			switch {
-			case r1 == r2:
-				return 0
-			case r1:
-				return -1
-			default:
-				return 1
-			}
-		})
-
-		for _, c := range svc.Containers {
-			containersOnMachine[c.MachineID] = append(containersOnMachine[c.MachineID], c.Container)
-		}
-
-		// Sort machines such that machines with the most containers that are up to date or can be updated in place
-		// are first, followed by machines with existing containers, and finally machines without containers.
-		slices.SortFunc(matchedMachines, func(m1, m2 *pb.MachineInfo) int {
-			if reusableContainersOnMachine[m1.Id] > 0 && reusableContainersOnMachine[m2.Id] > 0 {
-				return reusableContainersOnMachine[m2.Id] - reusableContainersOnMachine[m1.Id]
-			}
-			if reusableContainersOnMachine[m1.Id] > 0 {
-				return -1
-			}
-			if reusableContainersOnMachine[m2.Id] > 0 {
-				return 1
-			}
-			return len(containersOnMachine[m2.Id]) - len(containersOnMachine[m1.Id])
-		})
-	}
-
-	// Spread the containers across the available machines evenly using a simple round-robin approach, starting with
-	// machines that already have containers and prioritising machines with containers that match the desired spec.
-	for i := 0; i < int(spec.Replicas); i++ {
-		m := matchedMachines[i%len(matchedMachines)]
-		containers := containersOnMachine[m.Id]
-
-		if len(containers) == 0 {
-			// No more existing containers on this machine, create a new one.
-			plan.Operations = append(plan.Operations, &operation.RunContainerOperation{
-				ServiceID:         plan.ServiceID,
-				Spec:              spec,
-				MachineID:         m.Id,
-				MachineName:       m.Name,
-				SkipHealthMonitor: s.SkipHealthMonitor,
-			})
-			continue
-		}
-
-		ctr := containers[0]
-		containersOnMachine[m.Id] = containers[1:]
-
-		if status, ok := containerSpecStatuses[ctr.ID]; ok { // Contains statuses for only running containers.
-			if status == ContainerUpToDate {
-				continue
-			}
-			if status == ContainerNeedsUpdate {
-				plan.Operations = append(plan.Operations, &operation.UpdateContainerOperation{
-					ServiceID:   plan.ServiceID,
-					MachineID:   m.Id,
-					MachineName: m.Name,
-					Container:   ctr,
-					Options:     ContainerUpdateOptions(ctr, spec),
-				})
-				continue
-			}
-		}
-
-		// Replace the old container with a new one.
-		order := determineUpdateOrder(ctr, spec)
-		plan.Operations = append(plan.Operations, &operation.ReplaceContainerOperation{
-			ServiceID:         plan.ServiceID,
-			Spec:              spec,
-			MachineID:         m.Id,
-			MachineName:       m.Name,
-			OldContainer:      ctr,
-			Order:             order,
-			SkipHealthMonitor: s.SkipHealthMonitor,
-			StopGracePeriod:   spec.Container.StopGracePeriod,
-		})
-	}
-
-	// Remove any remaining containers that are not needed.
-	for mid, containers := range containersOnMachine {
-		for _, c := range containers {
-			plan.Operations = append(plan.Operations, &operation.RemoveContainerOperation{
-				MachineID:       mid,
-				MachineName:     machineNames[mid],
-				Container:       c,
-				StopGracePeriod: spec.Container.StopGracePeriod,
-			})
-		}
-	}
-
-	if ops := s.preDeployOperations(svc, plan); len(ops) > 0 {
-		plan.Operations = append(ops, plan.Operations...)
-	}
-
-	return plan, nil
-}
-
-// planGlobal creates a plan for a global service deployment, ensuring one container runs on each available machine.
-// For machines with an existing container, it attempts to start a new container before removing the old one if
-// possible. If the new container would have port conflicts with the existing one, the old container is removed first.
-// It handles multiple containers per machine (though this should not occur in normal operation) and skips machines
-// that are down.
-func (s *RollingStrategy) planGlobal(svc *api.Service, spec api.ServiceSpec) (ServicePlan, error) {
-	plan, err := newEmptyServicePlan(svc, spec)
-	if err != nil {
-		return plan, err
-	}
-
-	// Build a machine ID to name map from the cluster state to resolve IDs for operations.
-	machineNames := make(map[string]string, len(s.state.Machines))
-	for _, m := range s.state.Machines {
-		machineNames[m.Info.Id] = m.Info.Name
-	}
-
-	// Map machineID to service containers on that machine. For the global mode, there should be at most one
-	// container per machine but we use a slice to handle multiple containers that may exist due to a bug
-	// or interruption in the previous deployment.
-	containersOnMachine := make(map[string][]api.MachineServiceContainer)
-	if svc != nil {
-		for _, c := range svc.Containers {
-			containersOnMachine[c.MachineID] = append(containersOnMachine[c.MachineID], c)
-		}
-	}
-
-	sched := scheduler.NewServiceScheduler(s.state, spec)
-	availableMachines, err := sched.EligibleMachines()
-	if err != nil {
-		return plan, err
-	}
-
-	for _, m := range availableMachines {
-		containers := containersOnMachine[m.Info.Id]
-		ops, err := reconcileGlobalContainer(
-			containers,
-			spec,
-			plan.ServiceID,
-			m.Info,
-			s.ForceRecreate,
-			s.SkipHealthMonitor,
-		)
-		if err != nil {
-			return plan, err
-		}
-		plan.Operations = append(plan.Operations, ops...)
-
-		delete(containersOnMachine, m.Info.Id)
-	}
-
-	// Remove any remaining containers on machines that don't match the new placement constraints.
-	for _, containers := range containersOnMachine {
-		for _, c := range containers {
-			plan.Operations = append(plan.Operations, &operation.RemoveContainerOperation{
-				MachineID:       c.MachineID,
-				MachineName:     machineNames[c.MachineID],
-				Container:       c.Container,
-				StopGracePeriod: spec.Container.StopGracePeriod,
-			})
-		}
-	}
-
-	if ops := s.preDeployOperations(svc, plan); len(ops) > 0 {
-		plan.Operations = append(ops, plan.Operations...)
-	}
-
-	return plan, nil
-}
-
-// reconcileGlobalContainer returns a sequence of operations to reconcile containers on a machine for a global service.
-// It ensures exactly one container with the desired spec is running on the machine by creating a new container and
-// removing old ones. If there is a host port conflict, it stops the old container before starting a new one.
-func reconcileGlobalContainer(
-	containers []api.MachineServiceContainer,
-	spec api.ServiceSpec,
-	serviceID string,
-	machine *pb.MachineInfo,
-	forceRecreate, skipHealthCheck bool,
-) ([]operation.Operation, error) {
-	var ops []operation.Operation
-
-	if len(containers) == 0 {
-		// No containers on this machine, create a new one.
-		ops = append(ops, &operation.RunContainerOperation{
-			ServiceID:         serviceID,
-			Spec:              spec,
-			MachineID:         machine.Id,
-			MachineName:       machine.Name,
-			SkipHealthMonitor: skipHealthCheck,
-		})
-		return ops, nil
-	}
-
-	// Check if there is a container with the same spec already running. If so, remove the rest.
-	reused := false
-	for i, c := range containers {
-		if !c.Container.State.Running || c.Container.State.Paused {
-			// Skip containers that are not running.
-			continue
-		}
-
-		var status ContainerSpecStatus
-		if forceRecreate {
-			status = ContainerNeedsRecreate
-		} else {
-			status = EvalContainerChange(c.Container, spec)
-		}
-
+	reusableByMachine := make(map[string]int)
+	reusable := make(map[string]ContainerSpecStatus)
+	for _, c := range containers {
+		status := opts.replicaStatus(c.Container, plan.Spec)
 		if status != ContainerNeedsRecreate {
-			// The container is already running with the desired spec or can be updated in place to it.
-			reused = true
-			if status == ContainerNeedsUpdate {
-				ops = append(ops, &operation.UpdateContainerOperation{
-					ServiceID:   serviceID,
-					MachineID:   machine.Id,
-					MachineName: machine.Name,
-					Container:   c.Container,
-					Options:     ContainerUpdateOptions(c.Container, spec),
-				})
-			}
-			for j, old := range containers {
-				if i == j {
-					continue
-				}
-				ops = append(ops, &operation.RemoveContainerOperation{
-					MachineID:       old.MachineID,
-					MachineName:     machine.Name,
-					Container:       old.Container,
-					StopGracePeriod: spec.Container.StopGracePeriod,
-				})
-			}
-			break
-		}
-	}
-	if reused {
-		return ops, nil
-	}
-
-	// The machine has containers but none of them match the new spec.
-	// Find the first running container to replace (there should typically be only one).
-	var containerToReplace *api.MachineServiceContainer
-	for i, c := range containers {
-		if c.Container.State.Running {
-			containerToReplace = &containers[i]
-			break
+			reusable[c.Container.ID] = status
+			reusableByMachine[c.MachineID]++
 		}
 	}
 
-	if containerToReplace != nil {
-		// Stop any other running containers that have conflicting ports before replacing the container.
-		// This handles the edge case where multiple running containers exist (due to bugs or interrupted deployments)
-		// and more than one has ports that conflict with the new spec.
+	// Prefer a running container to one left in the created state by an interrupted deployment.
+	rank := func(c api.MachineServiceContainer) int {
+		if _, ok := reusable[c.Container.ID]; !ok {
+			return 2
+		}
+		if !c.Container.State.Running {
+			return 1
+		}
+		return 0
+	}
+	slices.SortFunc(containers, func(a, b api.MachineServiceContainer) int {
+		return rank(a) - rank(b)
+	})
+
+	// Prefer machines with the most reusable containers, then machines with existing containers.
+	remaining := containersByMachine(containers)
+	slices.SortFunc(machines, func(a, b *scheduler.Machine) int {
+		first, second := a.Info.Id, b.Info.Id
+		if reusableByMachine[first] > 0 || reusableByMachine[second] > 0 {
+			return reusableByMachine[second] - reusableByMachine[first]
+		}
+		return len(remaining[second]) - len(remaining[first])
+	})
+
+	// Distribute replicas round-robin, reusing containers first.
+	for i := 0; i < int(plan.Spec.Replicas); i++ {
+		machine := machines[i%len(machines)].Info
+		available := remaining[machine.Id]
+		if len(available) == 0 {
+			opts.place(plan, machine, nil, ContainerNeedsRecreate)
+			continue
+		}
+
+		current := &available[0]
+		remaining[machine.Id] = available[1:]
+		status := cmp.Or(reusable[current.ID], ContainerNeedsRecreate)
+		opts.place(plan, machine, current, status)
+	}
+	return remaining
+}
+
+func (opts Options) replicaStatus(c api.ServiceContainer, spec api.ServiceSpec) ContainerSpecStatus {
+	if opts.ForceRecreate || c.State.Paused {
+		return ContainerNeedsRecreate
+	}
+	if c.State.Running {
+		return EvalContainerChange(c, spec)
+	}
+
+	// A lost create reply can leave a container waiting for its first start.
+	// Resume it only if the spec matches and starting it won't bypass a required stop.
+	if c.State.Status != "created" || EvalContainerChange(c, spec) != ContainerUpToDate {
+		return ContainerNeedsRecreate
+	}
+	if determineUpdateOrder(c, spec) != api.UpdateOrderStartFirst {
+		return ContainerNeedsRecreate
+	}
+	return ContainerUpToDate
+}
+
+// Global services keep one running match per machine. Otherwise replace
+// the first running container and clean up leftovers from interrupted runs.
+func (opts Options) planGlobal(plan *ServicePlan, m *pb.MachineInfo, containers []api.ServiceContainer) {
+	var selected *api.ServiceContainer
+	status := ContainerNeedsRecreate
+	for i := range containers {
+		c := &containers[i]
+		if !c.State.Running {
+			continue
+		}
+		if selected == nil {
+			selected = c
+		}
+		if !opts.ForceRecreate && !c.State.Paused {
+			status = EvalContainerChange(*c, plan.Spec)
+			if status != ContainerNeedsRecreate {
+				selected = c
+				break
+			}
+		}
+	}
+
+	if selected != nil && status == ContainerNeedsRecreate {
+		// Free conflicting ports held by other running copies before replacement.
 		for _, c := range containers {
-			if c.Container.ID == containerToReplace.Container.ID || !c.Container.State.Running {
+			if c.ID == selected.ID || !c.State.Running {
 				continue
 			}
-			conflictingPorts, err := c.Container.ConflictingServicePorts(spec.Ports)
-			if err != nil || len(conflictingPorts) > 0 {
-				ops = append(ops, &operation.StopContainerOperation{
-					ServiceID:       serviceID,
-					ServiceName:     c.Container.ServiceSpec.Name,
-					ContainerID:     c.Container.ID,
-					MachineID:       machine.Id,
-					MachineName:     machine.Name,
-					StopGracePeriod: spec.Container.StopGracePeriod,
+			ports, err := c.ConflictingServicePorts(plan.Spec.Ports)
+			if err != nil || len(ports) > 0 {
+				plan.Operations = append(plan.Operations, &operation.StopContainerOperation{
+					ServiceName:     c.ServiceSpec.Name,
+					ContainerID:     c.ID,
+					MachineID:       m.Id,
+					MachineName:     m.Name,
+					StopGracePeriod: plan.Spec.Container.StopGracePeriod,
 				})
 			}
 		}
-
-		// Replace the running container with a new one.
-		order := determineUpdateOrder(containerToReplace.Container, spec)
-		ops = append(ops, &operation.ReplaceContainerOperation{
-			ServiceID:         serviceID,
-			Spec:              spec,
-			MachineID:         machine.Id,
-			MachineName:       machine.Name,
-			OldContainer:      containerToReplace.Container,
-			Order:             order,
-			SkipHealthMonitor: skipHealthCheck,
-			StopGracePeriod:   spec.Container.StopGracePeriod,
-		})
-
-		// Remove any other containers (there shouldn't be any in normal operation).
-		for _, c := range containers {
-			if c.Container.ID == containerToReplace.Container.ID {
-				continue
-			}
-			ops = append(ops, &operation.RemoveContainerOperation{
-				MachineID:       c.MachineID,
-				MachineName:     machine.Name,
-				Container:       c.Container,
-				StopGracePeriod: spec.Container.StopGracePeriod,
-			})
-		}
-	} else {
-		// No running containers, create a new one and remove all stopped containers.
-		ops = append(ops, &operation.RunContainerOperation{
-			ServiceID:         serviceID,
-			Spec:              spec,
-			MachineID:         machine.Id,
-			MachineName:       machine.Name,
-			SkipHealthMonitor: skipHealthCheck,
-		})
-		for _, c := range containers {
-			ops = append(ops, &operation.RemoveContainerOperation{
-				MachineID:       c.MachineID,
-				MachineName:     machine.Name,
-				Container:       c.Container,
-				StopGracePeriod: spec.Container.StopGracePeriod,
-			})
+	}
+	opts.place(plan, m, selected, status)
+	for i := range containers {
+		if &containers[i] != selected {
+			plan.remove(m.Id, m.Name, containers[i])
 		}
 	}
+}
 
-	return ops, nil
+func (opts Options) place(plan *ServicePlan, m *pb.MachineInfo, current *api.ServiceContainer, status ContainerSpecStatus) {
+	run := &operation.RunContainerOperation{
+		ServiceID:         plan.ServiceID,
+		Spec:              plan.Spec,
+		MachineID:         m.Id,
+		MachineName:       m.Name,
+		SkipHealthMonitor: opts.SkipHealthMonitor,
+	}
+	if current != nil {
+		switch status {
+		case ContainerUpToDate:
+			if current.State.Running {
+				return
+			}
+			run.CreatedID = current.ID
+		case ContainerNeedsUpdate:
+			plan.Operations = append(plan.Operations, &operation.UpdateContainerOperation{
+				MachineID:   m.Id,
+				MachineName: m.Name,
+				Container:   *current,
+				Options:     ContainerUpdateOptions(*current, plan.Spec),
+			})
+			return
+		default:
+			run.Replaces = current
+			run.Order = determineUpdateOrder(*current, plan.Spec)
+		}
+	}
+	plan.Operations = append(plan.Operations, run)
+}
+
+func (plan *ServicePlan) remove(id, name string, c api.ServiceContainer) {
+	plan.Operations = append(plan.Operations, &operation.RemoveContainerOperation{
+		MachineID:       id,
+		MachineName:     name,
+		Container:       c,
+		StopGracePeriod: plan.Spec.Container.StopGracePeriod,
+	})
 }
 
 // determineUpdateOrder determines the update order for replacing a container based on the service spec
@@ -472,58 +363,41 @@ func determineUpdateOrder(oldContainer api.ServiceContainer, spec api.ServiceSpe
 }
 
 // preDeployOperations returns operations for the pre-deploy hook if the spec has one and the plan updates the service.
-// It prepends StopPreDeployOperations for any running hook containers, followed by a RunPreDeployOperation on the same
+// It prepends removals for previous hook containers, followed by a RunPreDeployOperation on the same
 // machine as the first run/replace operation.
-func (s *RollingStrategy) preDeployOperations(svc *api.Service, plan ServicePlan) []operation.Operation {
+func (plan *ServicePlan) preDeployOperations(state *scheduler.ClusterState, svc *api.Service) []operation.Operation {
 	if plan.Spec.PreDeploy == nil {
 		return nil
 	}
 
-	// Find the first run or replace operation to determine the target machine.
-	var machineID, machineName string
+	var run *operation.RunContainerOperation
 	for _, op := range plan.Operations {
-		switch o := op.(type) {
-		case *operation.RunContainerOperation:
-			machineID = o.MachineID
-			machineName = o.MachineName
-		case *operation.ReplaceContainerOperation:
-			machineID = o.MachineID
-			machineName = o.MachineName
-		default:
-			continue
+		if run, _ = op.(*operation.RunContainerOperation); run != nil {
+			break
 		}
-		break
 	}
-
-	// Skip the hook as there are no run or replace operations.
-	if machineID == "" {
+	if run == nil {
 		return nil
 	}
 
 	var ops []operation.Operation
 
-	// Collect old pre-deploy container IDs to clean up and stop any that are still running.
-	var oldContainerIDs []string
+	// Retain the owner from the plan even if the old hook has already exited.
 	if svc != nil {
 		for _, c := range svc.HookContainers {
-			oldContainerIDs = append(oldContainerIDs, c.Container.ID)
-			if c.Container.State.Running {
-				hookMachineName, _ := s.state.MachineName(c.MachineID)
-				ops = append(ops, &operation.StopPreDeployOperation{
-					MachineID:   c.MachineID,
-					MachineName: hookMachineName,
-					Container:   c.Container,
-				})
-			}
+			name, _ := state.MachineName(c.MachineID)
+			ops = append(ops, &operation.RemoveContainerOperation{
+				MachineID:   c.MachineID,
+				MachineName: name,
+				Container:   c.Container,
+			})
 		}
 	}
-
 	ops = append(ops, &operation.RunPreDeployOperation{
-		ServiceID:       plan.ServiceID,
-		Spec:            plan.Spec,
-		MachineID:       machineID,
-		MachineName:     machineName,
-		OldContainerIDs: oldContainerIDs,
+		ServiceID:   plan.ServiceID,
+		Spec:        plan.Spec,
+		MachineID:   run.MachineID,
+		MachineName: run.MachineName,
 	})
 
 	return ops

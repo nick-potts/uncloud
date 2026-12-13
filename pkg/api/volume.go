@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/volume"
@@ -40,7 +41,7 @@ type VolumeSpec struct {
 // BindOptions represents options for a bind volume.
 type BindOptions struct {
 	// HostPath is the absolute path on the host filesystem. It may contain runtime templates such as
-	// {{.Container.Name}}, which the destination daemon renders before creating the container.
+	// {{.Container.Name}} or {{.DataDir}}, which the destination daemon renders before creating the container.
 	HostPath string
 	// CreateHostPath indicates whether the host path should be created if it doesn't exist.
 	// If false, deployment will fail if the path doesn't exist.
@@ -104,7 +105,7 @@ func (v *VolumeSpec) Validate() error {
 		if v.BindOptions == nil {
 			return fmt.Errorf("bind volume must have bind options")
 		}
-		if !path.IsAbs(v.BindOptions.HostPath) {
+		if !path.IsAbs(strings.TrimPrefix(v.BindOptions.HostPath, "{{.DataDir}}")) {
 			return fmt.Errorf("invalid host path: %q must be an absolute path", v.BindOptions.HostPath)
 		}
 	case VolumeTypeVolume, VolumeTypeTmpfs:
@@ -121,6 +122,18 @@ func (v *VolumeSpec) Equals(other VolumeSpec) bool {
 	other = other.SetDefaults()
 
 	return cmp.Equal(vol, other, cmpopts.EquateEmpty())
+}
+
+// DockerCreateOptions describes the same volume for placement and creation.
+func (v VolumeSpec) DockerCreateOptions() volume.CreateOptions {
+	opts := volume.CreateOptions{Name: v.DockerVolumeName()}
+	if o := v.VolumeOptions; o != nil {
+		opts.Labels = o.Labels
+		if o.Driver != nil {
+			opts.Driver, opts.DriverOpts = o.Driver.Name, o.Driver.Options
+		}
+	}
+	return opts
 }
 
 // MatchesDockerVolume checks if this VolumeSpec is compatible with the given named Docker volume.

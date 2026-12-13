@@ -21,24 +21,9 @@ import (
 )
 
 type Client interface {
-	api.ContainerClient
+	operation.Client
+	scheduler.Client
 	api.DNSClient
-	api.ImageClient
-	api.MachineClient
-	api.ServiceClient
-	api.VolumeClient
-}
-
-// Deployment manages the process of creating or updating a service to match a desired state.
-// It coordinates the validation, planning, and execution of deployment operations.
-type Deployment struct {
-	Service  *api.Service
-	Spec     api.ServiceSpec
-	Strategy Strategy
-	cli      Client
-	plan     *ServicePlan
-	// state is an optional current and planned cluster state used for scheduling decisions.
-	state *scheduler.ClusterState
 }
 
 type ServicePlan struct {
@@ -47,8 +32,17 @@ type ServicePlan struct {
 	// IsNewService indicates this plan creates a new service (first deployment) rather than updating an existing one.
 	IsNewService bool
 	// Spec is the desired service spec being deployed.
-	Spec api.ServiceSpec
-	operation.SequenceOperation
+	Spec       api.ServiceSpec
+	Operations []operation.Operation
+}
+
+func (sp *ServicePlan) Execute(ctx context.Context, cli operation.Client) error {
+	for _, op := range sp.Operations {
+		if err := op.Execute(ctx, cli); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Format renders the service plan as a styled block with a spec diff and nested container operations.
@@ -57,22 +51,21 @@ func (sp *ServicePlan) Format() string {
 	// Containers may have different specs after a failed deployment. The first replaced container determines the old
 	// spec for the diff because a container updated in place already has the new image. Otherwise, fallback to the
 	// first updated container and then the first removed one.
-	var hasRun, hasRemove bool
+	var hasRun bool
 	var replacedSpec, updatedSpec, removedSpec *api.ServiceSpec
 	for _, op := range sp.Operations {
 		switch o := op.(type) {
 		case *operation.RunContainerOperation:
-			hasRun = true
-		case *operation.ReplaceContainerOperation:
-			if replacedSpec == nil {
-				replacedSpec = &o.OldContainer.ServiceSpec
+			if o.Replaces == nil {
+				hasRun = true
+			} else if replacedSpec == nil {
+				replacedSpec = &o.Replaces.ServiceSpec
 			}
 		case *operation.UpdateContainerOperation:
 			if updatedSpec == nil {
 				updatedSpec = &o.Container.ServiceSpec
 			}
 		case *operation.RemoveContainerOperation:
-			hasRemove = true
 			if removedSpec == nil {
 				removedSpec = &o.Container.ServiceSpec
 			}
@@ -80,24 +73,16 @@ func (sp *ServicePlan) Format() string {
 	}
 	oldSpec := cmp.Or(replacedSpec, updatedSpec, removedSpec)
 
-	// Service line modifier and verb.
-	var modifier, verb string
-	switch {
-	case sp.IsNewService:
-		modifier = tui.BoldGreen.Render("+")
-		verb = "create"
-	// TODO: when service removal via a deployment is supported, handle "remove" verb here as well.
-	default:
-		modifier = tui.BoldYellow.Render("~")
-		verb = "update"
-	}
-
 	var out strings.Builder
-	line := modifier + " " + verb + " service " + tui.NameStyle.Render(sp.ServiceName)
-	if sp.Spec.Mode == api.ServiceModeGlobal {
-		line += " " + tui.Faint.Render("(global)")
+	if sp.IsNewService {
+		out.WriteString(tui.BoldGreen.Render("+") + " create service ")
+	} else {
+		out.WriteString(tui.BoldYellow.Render("~") + " update service ")
 	}
-	out.WriteString(line)
+	out.WriteString(tui.NameStyle.Render(sp.ServiceName))
+	if sp.Spec.Mode == api.ServiceModeGlobal {
+		out.WriteString(" " + tui.Faint.Render("(global)"))
+	}
 	out.WriteString("\n")
 
 	// Build spec diff table: columns are [modifier, attribute, value or change].
@@ -119,60 +104,49 @@ func (sp *ServicePlan) Format() string {
 			}
 		})
 
-	// Image row.
-	if oldSpec == nil {
-		if sp.IsNewService {
-			specTable.Row("", "image:", tui.FormatImage(sp.Spec.Container.Image, tui.Green))
-		} else {
-			specTable.Row("", "image:", tui.FormatImage(sp.Spec.Container.Image, tui.NoStyle))
-		}
-	} else {
+	switch {
+	case oldSpec != nil:
 		mod := ""
 		if oldSpec.Container.Image != sp.Spec.Container.Image {
 			mod = "~"
 		}
 		specTable.Row(mod, "image:", formatImageDiff(oldSpec.Container.Image, sp.Spec.Container.Image))
-	}
-
-	// An existing service without an old spec only has new containers added to up-to-date ones so its Caddy config and
-	// labels didn't change.
-	specChanged := sp.IsNewService || oldSpec != nil
-	var old api.ServiceSpec
-	if oldSpec != nil {
-		old = *oldSpec
+	case sp.IsNewService:
+		// Compare the remaining attributes against an empty service.
+		oldSpec = &api.ServiceSpec{}
+		specTable.Row("", "image:", tui.FormatImage(sp.Spec.Container.Image, tui.Green))
+	default:
+		// Only adding containers to an up-to-date service.
+		specTable.Row("", "image:", tui.FormatImage(sp.Spec.Container.Image, tui.NoStyle))
 	}
 
 	// Caddy config row.
-	if specChanged {
-		mod, value := formatCaddyConfigDiff(old.CaddyConfig(), sp.Spec.CaddyConfig(), sp.IsNewService)
+	if oldSpec != nil {
+		mod, value := formatCaddyConfigDiff(oldSpec.CaddyConfig(), sp.Spec.CaddyConfig(), sp.IsNewService)
 		if value != "" {
 			specTable.Row(mod, "caddy config:", value)
 		}
 	}
 
-	// Replicas row for replicated services.
-	if sp.Spec.Mode == api.ServiceModeReplicated {
-		replicasStr := fmt.Sprintf("%d", sp.Spec.Replicas)
-		if sp.IsNewService {
-			if sp.Spec.Replicas > 1 {
-				specTable.Row("", "replicas:", tui.Green.Render(replicasStr))
-			}
-		} else if sp.Spec.Replicas > 1 || hasRun || hasRemove {
-			mod := ""
-			if hasRun || hasRemove {
-				mod = "~"
-				replicasStr = tui.Green.Render(replicasStr)
-			}
-			specTable.Row(mod, "replicas:", replicasStr)
+	scaling := !sp.IsNewService && (hasRun || removedSpec != nil)
+	if sp.Spec.Mode == api.ServiceModeReplicated && (sp.Spec.Replicas > 1 || scaling) {
+		replicas := fmt.Sprint(sp.Spec.Replicas)
+		mod := ""
+		if scaling {
+			mod = "~"
 		}
+		if sp.IsNewService || scaling {
+			replicas = tui.Green.Render(replicas)
+		}
+		specTable.Row(mod, "replicas:", replicas)
 	}
 
 	specDiff := specTable.String() + "\n"
 
 	// Render the labels outside the table because they span multiple lines.
-	if specChanged {
-		specDiff += formatLabelsDiff("labels:", old.Labels, sp.Spec.Labels, sp.IsNewService)
-		specDiff += formatLabelsDiff("container labels:", old.Container.Labels, sp.Spec.Container.Labels,
+	if oldSpec != nil {
+		specDiff += formatLabelsDiff("labels:", oldSpec.Labels, sp.Spec.Labels, sp.IsNewService)
+		specDiff += formatLabelsDiff("container labels:", oldSpec.Container.Labels, sp.Spec.Container.Labels,
 			sp.IsNewService)
 	}
 
@@ -201,63 +175,74 @@ func (sp *ServicePlan) Format() string {
 
 // FormatSummary counts operations in the service plan and renders a styled summary line.
 func (sp *ServicePlan) FormatSummary() string {
-	var createCount, startFirstCount, stopFirstCount, updateCount, removeCount int
-	machines := make(map[string]struct{})
+	return formatSummary(nil, []*ServicePlan{sp}, false)
+}
 
-	for _, op := range sp.Operations {
-		switch o := op.(type) {
-		case *operation.RunContainerOperation:
-			machines[o.MachineID] = struct{}{}
-			createCount++
-		case *operation.ReplaceContainerOperation:
-			machines[o.MachineID] = struct{}{}
-			if o.Order == api.UpdateOrderStopFirst {
-				stopFirstCount++
-			} else {
-				startFirstCount++
+// FormatComposeSummary groups resumed containers with creates in the project footer.
+func FormatComposeSummary(volumes []*operation.CreateVolumeOperation, services []*ServicePlan) string {
+	return formatSummary(volumes, services, true)
+}
+
+func formatSummary(volumes []*operation.CreateVolumeOperation, services []*ServicePlan, groupResumes bool) string {
+	machines := make(map[string]bool)
+	creates := len(volumes)
+	var resumes, startFirst, stopFirst, updates, removes, access int
+	for _, v := range volumes {
+		machines[v.MachineID] = true
+	}
+	for _, service := range services {
+		for _, op := range service.Operations {
+			switch o := op.(type) {
+			case *operation.SetCaddyIngress:
+				access++
+				for _, id := range o.MachineIDs {
+					machines[id] = true
+				}
+			case *operation.RunContainerOperation:
+				machines[o.MachineID] = true
+				switch {
+				case o.Replaces != nil && o.Order == api.UpdateOrderStopFirst:
+					stopFirst++
+				case o.Replaces != nil:
+					startFirst++
+				case !groupResumes && o.CreatedID != "":
+					resumes++
+				default:
+					creates++
+				}
+			case *operation.UpdateContainerOperation:
+				machines[o.MachineID] = true
+				updates++
+			case *operation.RemoveContainerOperation:
+				machines[o.MachineID] = true
+				removes++
+			case *operation.StopContainerOperation:
+				// A later operation removes the stopped container.
+				machines[o.MachineID] = true
 			}
-		case *operation.UpdateContainerOperation:
-			machines[o.MachineID] = struct{}{}
-			updateCount++
-		case *operation.RemoveContainerOperation:
-			machines[o.MachineID] = struct{}{}
-			removeCount++
-		case *operation.StopContainerOperation:
-			// Stop operations aren't counted because a later operation in the plan removes the stopped container.
-			machines[o.MachineID] = struct{}{}
 		}
 	}
 
 	var parts []string
-	if createCount > 0 {
-		parts = append(parts,
-			tui.BoldGreen.Render(strconv.Itoa(createCount))+" "+tui.Green.Render("create"))
+	add := func(count int, label string, style lipgloss.Style) {
+		if count > 0 {
+			parts = append(parts, style.Bold(true).Render(strconv.Itoa(count))+" "+style.Render(label))
+		}
 	}
-	if startFirstCount > 0 {
-		parts = append(parts,
-			tui.BoldGreen.Render(strconv.Itoa(startFirstCount))+" "+tui.Green.Render("replace (start-first)"))
-	}
-	if stopFirstCount > 0 {
-		parts = append(parts,
-			tui.BoldYellow.Render(strconv.Itoa(stopFirstCount))+" "+tui.Yellow.Render("replace (stop-first)"))
-	}
-	if updateCount > 0 {
-		parts = append(parts,
-			tui.BoldYellow.Render(strconv.Itoa(updateCount))+" "+tui.Yellow.Render("update (in place)"))
-	}
-	if removeCount > 0 {
-		parts = append(parts,
-			tui.BoldRed.Render(strconv.Itoa(removeCount))+" "+tui.Red.Render("remove"))
-	}
+	add(access, "certificate access change", tui.Yellow)
+	add(creates, "create", tui.Green)
+	add(resumes, "resume", tui.Green)
+	add(startFirst, "replace (start-first)", tui.Green)
+	add(stopFirst, "replace (stop-first)", tui.Yellow)
+	add(updates, "update (in place)", tui.Yellow)
+	add(removes, "remove", tui.Red)
 
-	machinesWord := "machines"
+	word := "machines"
 	if len(machines) == 1 {
-		machinesWord = "machine"
+		word = "machine"
 	}
-	parts = append(parts, fmt.Sprintf("across %s %s", tui.Bold.Render(strconv.Itoa(len(machines))), machinesWord))
-
-	sep := " " + tui.Faint.Render("·") + " "
-	return strings.Join(parts, sep)
+	parts = append(parts, "across "+tui.Bold.Render(strconv.Itoa(len(machines)))+" "+word)
+	return strings.Join(parts, " "+tui.Faint.Render("·")+" ")
 }
 
 // formatImageDiff formats the image for display. If oldImage is empty, it formats newImage as a new (green) value.
@@ -274,16 +259,7 @@ func formatImageDiff(oldImage, newImage string) string {
 	oldRef, _ := reference.ParseDockerRef(oldImage)
 	newRef, _ := reference.ParseDockerRef(newImage)
 
-	// If either uses a digest, show full old → new.
-	_, oldDigested := oldRef.(reference.Digested)
-	_, newDigested := newRef.(reference.Digested)
-	if oldDigested || newDigested {
-		return tui.FormatImage(oldImage, tui.Red) + " " +
-			tui.Faint.Render("→") + " " +
-			tui.FormatImage(newImage, tui.Green)
-	}
-
-	// If repos match and both are tagged, show only tag diff.
+	// ParseDockerRef drops the tag on digested references, so only two tags can use the short diff.
 	oldTagged, oldOk := oldRef.(reference.NamedTagged)
 	newTagged, newOk := newRef.(reference.NamedTagged)
 	if oldOk && newOk && reference.FamiliarName(oldRef) == reference.FamiliarName(newRef) {
@@ -294,7 +270,7 @@ func formatImageDiff(oldImage, newImage string) string {
 			tui.Green.Render(newTagged.Tag())
 	}
 
-	// Different repos: full old → new.
+	// Show full references for digests, different repositories and unparsed images.
 	return tui.FormatImage(oldImage, tui.Red) + " " +
 		tui.Faint.Render("→") + " " +
 		tui.FormatImage(newImage, tui.Green)
@@ -362,7 +338,12 @@ func formatCaddyConfigDiff(oldConfig, newConfig string, isNewService bool) (mod,
 // formatLabelsDiff renders a block with the attribute name followed by a nested line for each added, changed, or
 // removed label, sorted by key. It returns an empty string if the labels are the same.
 func formatLabelsDiff(attribute string, oldLabels, newLabels map[string]string, isNewService bool) string {
-	keys := slices.Concat(slices.Collect(maps.Keys(oldLabels)), slices.Collect(maps.Keys(newLabels)))
+	if maps.Equal(oldLabels, newLabels) {
+		return ""
+	}
+	keys := make([]string, 0, len(oldLabels)+len(newLabels))
+	keys = slices.AppendSeq(keys, maps.Keys(oldLabels))
+	keys = slices.AppendSeq(keys, maps.Keys(newLabels))
 	slices.Sort(keys)
 
 	var lines strings.Builder
@@ -395,9 +376,6 @@ func formatLabelsDiff(attribute string, oldLabels, newLabels map[string]string, 
 
 		lines.WriteString("    " + mod + " " + diff + "\n")
 	}
-	if lines.Len() == 0 {
-		return ""
-	}
 
 	blockMod := tui.Yellow.Render("~")
 	switch {
@@ -421,117 +399,92 @@ func formatLabelValue(value string) string {
 	return value
 }
 
-// NewDeployment creates a new deployment for the given service specification.
-// If strategy is nil, a default RollingStrategy will be used.
-func NewDeployment(cli Client, spec api.ServiceSpec, strategy Strategy) *Deployment {
-	if strategy == nil {
-		strategy = &RollingStrategy{}
+// PlanVolumes reserves missing volumes in the same placement snapshot the
+// service plan will use. Nothing is created until both plans succeed.
+func PlanVolumes(state *scheduler.ClusterState, serviceSpecs []api.ServiceSpec) ([]*operation.CreateVolumeOperation, error) {
+	volumeScheduler, err := scheduler.NewVolumeScheduler(state, serviceSpecs)
+	if err != nil {
+		return nil, fmt.Errorf("init volume scheduler: %w", err)
+	}
+	scheduledVolumes, err := volumeScheduler.Schedule()
+	if err != nil {
+		return nil, fmt.Errorf("schedule volumes: %w", err)
 	}
 
-	return &Deployment{
-		Spec:     spec,
-		Strategy: strategy,
-		cli:      cli,
+	// Generate operations to create scheduled missing volumes.
+	var ops []*operation.CreateVolumeOperation
+	for machineID, volumes := range scheduledVolumes {
+		for _, v := range volumes {
+			machineName := machineID
+			if m, ok := state.Machine(machineID); ok {
+				machineName = m.Info.Name
+			}
+
+			ops = append(ops, &operation.CreateVolumeOperation{
+				MachineID:   machineID,
+				MachineName: machineName,
+				VolumeSpec:  v,
+			})
+		}
 	}
+
+	return ops, nil
 }
 
-// NewDeploymentWithClusterState creates a new deployment like NewDeployment but also with a provided current cluster
-// state used for scheduling decisions.
-func NewDeploymentWithClusterState(
-	cli Client, spec api.ServiceSpec, strategy Strategy, state *scheduler.ClusterState,
-) *Deployment {
-	d := NewDeployment(cli, spec, strategy)
-	d.state = state
-	return d
+// PlanService inspects the service and its placement before planning a rolling deployment.
+func PlanService(ctx context.Context, cli Client, spec api.ServiceSpec, opts Options) (ServicePlan, error) {
+	state, err := scheduler.InspectClusterState(ctx, cli, len(spec.MountedDockerVolumes()) != 0, spec.Name)
+	if err != nil {
+		return ServicePlan{}, fmt.Errorf("inspect cluster state: %w", err)
+	}
+	return PlanServiceWithState(ctx, cli, state, spec, opts)
 }
 
-// Plan returns a plan of operations to reconcile the service to the desired state.
-// If a plan has already been created, the same plan will be returned.
-func (d *Deployment) Plan(ctx context.Context) (ServicePlan, error) {
-	if d.plan != nil {
-		return *d.plan, nil
+// PlanServiceWithState plans against the same owner replies as the other services in this command.
+func PlanServiceWithState(ctx context.Context, cli Client, state *scheduler.ClusterState, spec api.ServiceSpec, opts Options) (ServicePlan, error) {
+	if err := spec.Validate(); err != nil {
+		return ServicePlan{}, fmt.Errorf("invalid deployment: invalid service spec: %w", err)
 	}
-
-	// Validate the user-provided spec before resolving it.
-	if err := d.Validate(ctx); err != nil {
+	if err := api.ValidateCaddyStorage(spec.CaddyConfig()); err != nil {
 		return ServicePlan{}, fmt.Errorf("invalid deployment: %w", err)
 	}
-
-	clusterDomain, err := d.cli.GetDomain(ctx)
-	if err != nil && !errors.Is(err, api.ErrNotFound) {
-		return ServicePlan{}, fmt.Errorf("get cluster domain: %w", err)
+	var svc *api.Service
+	if current, ok := state.Services[spec.Name]; ok {
+		svc = &current
+		if err := validateUpdate(svc, spec); err != nil {
+			return ServicePlan{}, fmt.Errorf("invalid deployment: %w", err)
+		}
 	}
-	specResolver := &ServiceSpecResolver{
-		// If no domain is configured, an empty domain is used for the resolver.
-		ClusterDomain: clusterDomain.Name,
-	}
-
-	resolvedSpec, err := specResolver.Resolve(d.Spec)
+	resolvedSpec, err := resolve(ctx, cli, spec)
 	if err != nil {
 		return ServicePlan{}, fmt.Errorf("resolve service spec: %w", err)
 	}
-
-	if d.state == nil {
-		d.state, err = scheduler.InspectClusterState(ctx, d.cli)
-		if err != nil {
-			return ServicePlan{}, fmt.Errorf("inspect cluster state: %w", err)
-		}
-	}
-
-	plan, err := d.Strategy.Plan(d.state, d.Service, resolvedSpec)
+	plan, err := opts.plan(state, svc, resolvedSpec)
 	if err != nil {
-		return ServicePlan{}, fmt.Errorf("create plan using %s strategy: %w", d.Strategy.Type(), err)
+		return ServicePlan{}, fmt.Errorf("create plan using rolling strategy: %w", err)
 	}
-	d.plan = &plan
-
 	return plan, nil
 }
 
-// Validate checks if the deployment specification is valid.
-func (d *Deployment) Validate(ctx context.Context) error {
-	if err := d.Spec.Validate(); err != nil {
-		return fmt.Errorf("invalid service spec: %w", err)
-	}
-
-	if d.Service == nil && d.Spec.Name != "" {
-		svc, err := d.cli.InspectService(ctx, d.Spec.Name)
-		if err == nil {
-			d.Service = &svc
-		} else if !errors.Is(err, api.ErrNotFound) {
-			return fmt.Errorf("inspect service: %w", err)
+func validateUpdate(svc *api.Service, spec api.ServiceSpec) error {
+	for _, ctr := range svc.Containers {
+		if err := api.ValidateCaddyStorage(ctr.Container.ServiceSpec.CaddyConfig()); err != nil {
+			return fmt.Errorf("existing service %s: %w", svc.Name, err)
 		}
 	}
-	// d.Service is nil if the service doesn't exist yet (first deployment).
-	if d.Service == nil {
-		return nil
-	}
-
-	if d.Service.Name != d.Spec.Name {
+	if svc.Name != spec.Name {
 		return errors.New("service name cannot be changed")
 	}
 
 	// Resolve the default mode if not specified.
-	mode := d.Spec.Mode
+	mode := spec.Mode
 	if mode == "" {
 		mode = api.ServiceModeReplicated
 	}
 
-	if mode != d.Service.Mode {
+	if mode != svc.Mode {
 		return errors.New("service mode cannot be changed")
 	}
 
 	return nil
-}
-
-// Run executes the deployment plan and returns the ID of the created or updated service.
-// It will create a new plan if one hasn't been created yet. The deployment will either create a new service or update
-// the existing one to match the desired specification.
-// TODO: forbid to run the same deployment more than once.
-func (d *Deployment) Run(ctx context.Context) (ServicePlan, error) {
-	plan, err := d.Plan(ctx)
-	if err != nil {
-		return plan, fmt.Errorf("create plan: %w", err)
-	}
-
-	return plan, plan.Execute(ctx, d.cli)
 }

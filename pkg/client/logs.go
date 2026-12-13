@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"slices"
 
 	"github.com/docker/docker/pkg/stringid"
 	"github.com/psviderski/uncloud/api/pb"
 	"github.com/psviderski/uncloud/pkg/api"
+	"google.golang.org/grpc"
 )
 
 // ServiceLogs streams log entries from all service containers in chronological order based on timestamps.
@@ -45,14 +47,12 @@ func (cli *Client) ServiceLogs(
 		containers = slices.Collect(maps.Values(selected))
 	}
 
-	machines, err := cli.ListMachines(ctx, &api.MachineFilter{
-		NamesOrIDs: opts.Machines,
-	})
+	machines, err := cli.ListMachines(ctx, opts.Machines)
 	if err != nil {
 		return svc, nil, fmt.Errorf("list machines: %w", err)
 	}
 
-	ctrStreams := make([]<-chan api.ServiceLogEntry, 0, len(containers))
+	sources := make([]api.ServiceLogEntryMetadata, 0, len(containers))
 	for _, ctr := range containers {
 		// Skip containers not running on the specified machines.
 		m := machines.FindByNameOrID(ctr.MachineID)
@@ -66,93 +66,43 @@ func (cli *Client) ServiceLogs(
 			machineName = m.Machine.Name
 		}
 
-		stream, err := cli.ContainerLogs(ctx, ctr.MachineID, ctr.Container.ID, opts)
-		if err != nil {
-			// TODO: cancel already-opened streams. Currently they leak until ctx is cancelled which could
-			//  be critical when used as SDK.
-			return svc, nil, fmt.Errorf("stream logs from service container '%s' on machine '%s': %w",
-				stringid.TruncateID(ctr.Container.ID), machineName, err)
-		}
-
-		// Enrich log entries from the container with service metadata.
-		metadata := api.ServiceLogEntryMetadata{
+		sources = append(sources, api.ServiceLogEntryMetadata{
 			ServiceID:   svc.ID,
 			ServiceName: svc.Name,
 			ContainerID: ctr.Container.ID,
 			MachineID:   ctr.MachineID,
 			MachineName: machineName,
 			Hook:        ctr.Container.Config.Labels[api.LabelHook],
-		}
-		enrichedStream := logsStreamWithServiceMetadata(stream, metadata)
-		ctrStreams = append(ctrStreams, enrichedStream)
+		})
 	}
-
-	if len(ctrStreams) == 0 {
+	if len(sources) == 0 {
 		return svc, nil, errors.New("no service containers found on the specified machine(s)")
 	}
 
-	// Use the log merger to combine streams from all containers in chronological order.
-	merger := NewLogMerger(ctrStreams, DefaultLogMergerOptions)
-	mergedStream := merger.Stream()
-
-	return svc, mergedStream, nil
+	logs, err := cli.mergeLogs(ctx, sources, opts)
+	return svc, logs, err
 }
 
 // ContainerLogs streams log entries from a single container on a specified machine.
 func (cli *Client) ContainerLogs(
 	ctx context.Context, machineNameOrID string, containerID string, opts api.ServiceLogsOptions,
 ) (<-chan api.LogEntry, error) {
-	proxyCtx := ProxySingleMachineContext(ctx, machineNameOrID)
-
-	req := &pb.LogsRequest{
-		Id:     containerID,
-		Follow: opts.Follow,
-		Tail:   int32(opts.Tail),
-		Since:  opts.Since,
-		Until:  opts.Until,
-	}
-	if !opts.Follow && opts.Tail == 0 {
-		// If not following and tail is 0, set tail to -1 to return all logs.
-		// Otherwise, no logs will be returned at all.
-		req.Tail = -1
-	}
-
-	stream, err := cli.Docker.GRPCClient.ContainerLogs(proxyCtx, req)
+	target := MachineContext(ctx, machineNameOrID)
+	stream, err := cli.Docker.GRPCClient.ContainerLogs(target, logsRequest(containerID, opts))
 	if err != nil {
 		return nil, err
 	}
-
 	ch := make(chan api.LogEntry)
-
 	go func() {
 		defer close(ch)
-
-		for {
-			pbEntry, err := stream.Recv()
-			if err == io.EOF {
-				return
-			}
-			if err != nil {
-				ch <- api.LogEntry{
-					Err: err,
-				}
-				return
-			}
-
-			entry := api.LogEntry{
-				Stream:    api.LogStreamTypeFromProto(pbEntry.Stream),
-				Message:   pbEntry.Message,
-				Timestamp: pbEntry.Timestamp.AsTime(),
-			}
-
+		for entry := range logEntries(stream, api.ServiceLogEntryMetadata{}) {
 			select {
-			case ch <- entry:
+			case ch <- entry.LogEntry:
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
-
 	return ch, nil
 }
 
@@ -162,7 +112,7 @@ func (cli *Client) ContainerLogs(
 func (cli *Client) MachineLogs(
 	ctx context.Context, service string, opts api.ServiceLogsOptions,
 ) (<-chan api.ServiceLogEntry, error) {
-	machines, err := cli.ListMachines(ctx, &api.MachineFilter{NamesOrIDs: opts.Machines})
+	machines, err := cli.ListMachines(ctx, opts.Machines)
 	if err != nil {
 		return nil, fmt.Errorf("list machines: %w", err)
 	}
@@ -170,100 +120,82 @@ func (cli *Client) MachineLogs(
 		return nil, errors.New("no machines found")
 	}
 
-	streams := make([]<-chan api.ServiceLogEntry, 0, len(machines))
+	sources := make([]api.ServiceLogEntryMetadata, 0, len(machines))
 	for _, m := range machines {
-		ch, err := cli.systemServiceLogs(ctx, m.Machine.Id, service, opts)
-		if err != nil {
-			// TODO: cancel already-opened streams. Currently they leak until ctx is cancelled which could
-			//  be critical when used as SDK.
-			return nil, fmt.Errorf("stream logs from system service '%s' on machine '%s': %w",
-				service, m.Machine.Name, err)
-		}
-
-		// Enrich log entries with the system service name and machine metadata.
-		metadata := api.ServiceLogEntryMetadata{
+		sources = append(sources, api.ServiceLogEntryMetadata{
 			ServiceID:   service,
 			ServiceName: service,
 			MachineID:   m.Machine.Id,
 			MachineName: m.Machine.Name,
-		}
-		streams = append(streams, logsStreamWithServiceMetadata(ch, metadata))
+		})
 	}
-
-	merger := NewLogMerger(streams, DefaultLogMergerOptions)
-	return merger.Stream(), nil
+	return cli.mergeLogs(ctx, sources, opts)
 }
 
-// systemServiceLogs streams log entries from a single system service on the specified machine.
-func (cli *Client) systemServiceLogs(
-	ctx context.Context, machineID, service string, opts api.ServiceLogsOptions,
-) (<-chan api.LogEntry, error) {
-	proxyCtx := ProxySingleMachineContext(ctx, machineID)
-
-	req := &pb.LogsRequest{
-		Id:     service,
-		Follow: opts.Follow,
-		Tail:   int32(opts.Tail),
-		Since:  opts.Since,
-		Until:  opts.Until,
+func (cli *Client) mergeLogs(
+	ctx context.Context, sources []api.ServiceLogEntryMetadata, opts api.ServiceLogsOptions,
+) (<-chan api.ServiceLogEntry, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	merger := LogMerger{opts: DefaultLogMergerOptions}
+	for _, source := range sources {
+		target := MachineContext(ctx, source.MachineID)
+		var stream grpc.ServerStreamingClient[pb.LogEntry]
+		var err error
+		if source.ContainerID != "" {
+			stream, err = cli.Docker.GRPCClient.ContainerLogs(target, logsRequest(source.ContainerID, opts))
+			if err != nil {
+				cancel()
+				return nil, fmt.Errorf("stream logs from service container '%s' on machine '%s': %w",
+					stringid.TruncateID(source.ContainerID), source.MachineName, err)
+			}
+		} else {
+			stream, err = cli.MachineClient.MachineLogs(target, logsRequest(source.ServiceName, opts))
+			if err != nil {
+				cancel()
+				return nil, fmt.Errorf("stream logs from system service '%s' on machine '%s': %w",
+					source.ServiceName, source.MachineName, err)
+			}
+		}
+		merger.streams = append(merger.streams, logEntries(stream, source))
 	}
-	if !opts.Follow && opts.Tail == 0 {
-		// If not following and tail is 0, set tail to -1 to return all logs.
-		// Otherwise, no logs will be returned at all.
-		req.Tail = -1
-	}
 
-	stream, err := cli.MachineClient.MachineLogs(proxyCtx, req)
-	if err != nil {
-		return nil, err
-	}
-
-	ch := make(chan api.LogEntry)
+	out := make(chan api.ServiceLogEntry)
 	go func() {
-		defer close(ch)
+		defer cancel()
+		merger.run(ctx, out)
+	}()
+	return out, nil
+}
 
+func logsRequest(id string, opts api.ServiceLogsOptions) *pb.LogsRequest {
+	tail := opts.Tail
+	if !opts.Follow && tail == 0 {
+		tail = -1
+	}
+	return &pb.LogsRequest{Id: id, Follow: opts.Follow, Tail: int32(tail), Since: opts.Since, Until: opts.Until}
+}
+
+func logEntries(
+	stream grpc.ServerStreamingClient[pb.LogEntry], source api.ServiceLogEntryMetadata,
+) iter.Seq[api.ServiceLogEntry] {
+	return func(yield func(api.ServiceLogEntry) bool) {
 		for {
-			pbEntry, err := stream.Recv()
+			msg, err := stream.Recv()
 			if err == io.EOF {
 				return
 			}
 			if err != nil {
-				ch <- api.LogEntry{Err: err}
+				yield(api.ServiceLogEntry{Metadata: source, LogEntry: api.LogEntry{Err: err}})
 				return
 			}
-
 			entry := api.LogEntry{
-				Stream:    api.LogStreamTypeFromProto(pbEntry.Stream),
-				Message:   pbEntry.Message,
-				Timestamp: pbEntry.Timestamp.AsTime(),
+				Stream:    api.LogStreamTypeFromProto(msg.Stream),
+				Message:   msg.Message,
+				Timestamp: msg.Timestamp.AsTime(),
 			}
-
-			select {
-			case ch <- entry:
-			case <-ctx.Done():
+			if !yield(api.ServiceLogEntry{Metadata: source, LogEntry: entry}) {
 				return
 			}
 		}
-	}()
-
-	return ch, nil
-}
-
-// logsStreamWithServiceMetadata wraps a container logs stream and enriches each log entry with service metadata.
-func logsStreamWithServiceMetadata(
-	stream <-chan api.LogEntry, metadata api.ServiceLogEntryMetadata,
-) <-chan api.ServiceLogEntry {
-	out := make(chan api.ServiceLogEntry)
-
-	go func() {
-		for entry := range stream {
-			out <- api.ServiceLogEntry{
-				Metadata: metadata,
-				LogEntry: entry,
-			}
-		}
-		close(out)
-	}()
-
-	return out
+	}
 }

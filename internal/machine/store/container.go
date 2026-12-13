@@ -15,13 +15,11 @@ const containers = "containers"
 
 // PublishContainers replaces only this machine's inventory. An empty inventory
 // withdraws all of its containers. Failed Docker reads must never call this.
-func (s *Store) PublishContainers(ctx context.Context, local []api.ServiceContainer) error {
-	inventory := make([]api.Replica, len(local))
-	for i, ctr := range local {
-		if ctr.ContainerJSONBase == nil || ctr.Config == nil {
-			return errors.New("incomplete Docker inspection")
+func (s *Store) PublishContainers(ctx context.Context, inventory []api.Replica) error {
+	for _, replica := range inventory {
+		if replica.ID == "" {
+			return errors.New("missing replica ID")
 		}
-		inventory[i] = ctr.Replica()
 	}
 	slices.SortFunc(inventory, func(a, b api.Replica) int { return cmp.Compare(a.ID, b.ID) })
 	data, err := json.Marshal(inventory)

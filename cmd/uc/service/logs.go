@@ -178,7 +178,7 @@ func RunLogs(ctx context.Context, uncli *cli.CLI, args []string, opts logs.Optio
 	// Fetch machine names for all machines (machineIDsSet) service containers are running on.
 	// Note: this is the full set per service, not narrowed by --machine or per-container filters,
 	// so the formatter may pad columns wider than strictly needed when filters are active.
-	machines, err := c.ListMachines(ctx, &api.MachineFilter{NamesOrIDs: machineIDsSet.ToSlice()})
+	machines, err := c.ListMachines(ctx, machineIDsSet.ToSlice())
 	if err != nil {
 		return fmt.Errorf("list machines: %w", err)
 	}

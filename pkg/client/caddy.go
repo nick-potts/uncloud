@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,10 +13,13 @@ import (
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	waypost "github.com/nick-potts/waypost/go"
 	"github.com/psviderski/uncloud/api/pb"
+	"github.com/psviderski/uncloud/internal/machine/store"
 	"github.com/psviderski/uncloud/internal/version"
 	"github.com/psviderski/uncloud/pkg/api"
 	"github.com/psviderski/uncloud/pkg/client/deploy"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -47,6 +52,40 @@ var (
 	caddyImageTagRegex = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 	caddyStorageRegex  = regexp.MustCompile(`(?m)^[ \t]*storage[ \t]+(\S+)`)
 )
+
+// SetCaddyIngress signs the placement chosen by the operator. A machine's
+// Docker inventory cannot grant it access to other machines' certificate keys.
+func (cli *Client) SetCaddyIngress(ctx context.Context, ids []string) error {
+	if cli.operatorDir == "" {
+		return fmt.Errorf("changing Caddy certificate access requires the operator directory")
+	}
+	members, err := store.DecodeAssignments(cli.Assignments())
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if members[id] == nil {
+			return fmt.Errorf("unknown Caddy machine %q", id)
+		}
+	}
+	updates := make(map[string]string)
+	for id, m := range members {
+		m.CaddyIngress = slices.Contains(ids, id)
+		data, err := proto.Marshal(m)
+		if err != nil {
+			return err
+		}
+		updates[id] = base64.StdEncoding.EncodeToString(data)
+	}
+	if err := waypost.Assign(ctx, cli.operatorDir, updates); err != nil {
+		return fmt.Errorf("sign Caddy placement: %w", err)
+	}
+	visit, err := waypost.Visit(ctx, cli.operatorDir, cli.conn.entryID)
+	if err != nil {
+		return fmt.Errorf("publish Caddy placement: %w", err)
+	}
+	return visit.Close()
+}
 
 // CaddyClient provides Caddy operations over its parent Client's connection.
 // The parent client owns the connection and must be used to close it.

@@ -8,6 +8,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	composecli "github.com/compose-spec/compose-go/v2/cli"
+	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v2/pkg/progress"
 	"github.com/docker/docker/pkg/stringid"
 	"github.com/psviderski/uncloud/internal/cli"
@@ -23,11 +24,7 @@ import (
 )
 
 type deployOptions struct {
-	cli.BuildServicesOptions
-
-	files      []string
-	profiles   []string
-	services   []string
+	composeOptions
 	noBuild    bool
 	recreate   bool
 	skipHealth bool
@@ -44,7 +41,7 @@ func NewDeployCommand() *cobra.Command {
 			cli.BindEnvToFlag(cmd, "yes", "UNCLOUD_AUTO_CONFIRM")
 
 			uncli := cmd.Context().Value("cli").(*cli.CLI)
-			opts.services = args
+			opts.Services = args
 
 			return runDeploy(cmd.Context(), uncli, opts)
 		},
@@ -54,19 +51,9 @@ func NewDeployCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringArrayVar(&opts.BuildServicesOptions.BuildArgs, "build-arg", nil,
-		"Set a build-time variable for services. Used in Dockerfiles that declare the variable with ARG.\n"+
-			"Can be specified multiple times. Format: --build-arg VAR=VALUE")
-	cmd.Flags().BoolVar(&opts.BuildServicesOptions.Pull, "build-pull", false,
-		"Always attempt to pull newer versions of base images before building service images.")
-	cmd.Flags().StringSliceVarP(&opts.files, "file", "f", nil,
-		"One or more Compose files to deploy services from. (default compose.yaml)")
+	opts.flags(cmd, "build-pull")
 	cmd.Flags().BoolVar(&opts.noBuild, "no-build", false,
 		"Do not build new images before deploying services.")
-	cmd.Flags().BoolVar(&opts.BuildServicesOptions.NoCache, "no-cache", false,
-		"Do not use cache when building images.")
-	cmd.Flags().StringSliceVarP(&opts.profiles, "profile", "p", nil,
-		"One or more Compose profiles to enable.")
 	cmd.Flags().BoolVar(&opts.recreate, "recreate", false,
 		"Recreate containers even if their configuration and image haven't changed.")
 	cmd.Flags().BoolVar(&opts.skipHealth, "skip-health", false,
@@ -92,32 +79,12 @@ func runDeploy(ctx context.Context, uncli *cli.CLI, opts deployOptions) error {
 
 	uncli.SetClusterContextIfUnset(compose.ClusterContext(project))
 
-	if len(opts.services) > 0 {
+	if len(opts.Services) > 0 {
 		// Includes service dependencies by default. This is the default docker compose behavior.
-		project, err = project.WithSelectedServices(opts.services)
+		project, err = project.WithSelectedServices(opts.Services)
 		if err != nil {
 			return fmt.Errorf("select services: %w", err)
 		}
-	}
-
-	servicesToBuild, err := cli.ServicesThatNeedBuild(project, opts.services, false)
-	if err != nil {
-		return fmt.Errorf("determine services to build: %w", err)
-	}
-
-	if len(servicesToBuild) > 0 {
-		if opts.noBuild {
-			fmt.Println("Not building services as requested.")
-		} else {
-			// Build service images without pushing them to cluster yet to not connect to the cluster twice.
-			opts.BuildServicesOptions.Deps = true // build dependencies as deploy includes them by default
-			opts.BuildServicesOptions.Services = opts.services
-
-			if err = uncli.BuildServices(ctx, project, opts.BuildServicesOptions); err != nil {
-				return fmt.Errorf("build services: %w", err)
-			}
-		}
-		fmt.Println()
 	}
 
 	clusterClient, err := uncli.ConnectCluster(ctx)
@@ -126,61 +93,13 @@ func runDeploy(ctx context.Context, uncli *cli.CLI, opts deployOptions) error {
 	}
 	defer clusterClient.Close()
 
-	if len(servicesToBuild) > 0 && !opts.noBuild {
-		// Push built service images to cluster machines one at a time.
-		var errs []error
-		for _, s := range servicesToBuild {
-			if s.Image == "" {
-				// Skip services without an image name (shouldn't happen for services with build config).
-				continue
-			}
-
-			// Push to the specified x-machines or to *all* cluster machines if not specified.
-			var pushOpts client.PushImageOptions
-			if machines, ok := s.Extensions[compose.MachinesExtensionKey].(compose.MachinesSource); ok {
-				pushOpts.Machines = machines
-			}
-			if len(pushOpts.Machines) == 0 {
-				pushOpts.AllMachines = true
-			}
-
-			boldStyle := lipgloss.NewStyle().Bold(true)
-			err = progress.RunWithTitle(ctx, func(ctx context.Context) error {
-				if err = clusterClient.PushImage(ctx, s.Image, pushOpts); err != nil {
-					return fmt.Errorf("push image '%s' for service '%s': %w", s.Image, s.Name, err)
-				}
-				return nil
-			}, uncli.ProgressOut(), fmt.Sprintf("Pushing image %s to cluster", boldStyle.Render(s.Image)))
-			// Collect errors to try pushing all images.
-			if err != nil {
-				errs = append(errs, err)
-			}
-		}
-
-		if err = errors.Join(errs...); err != nil {
-			return err
-		}
-		fmt.Println()
-	}
-
-	// Resolve 'secret://name' references to actual secret values before creating a deployment.
 	if compose.HasCommandSecretRefs(project) {
 		fmt.Fprintln(os.Stderr, "Resolving secrets...")
 	}
-	if err = compose.ResolveSecrets(ctx, project); err != nil {
-		return fmt.Errorf("resolve secrets: %w", err)
-	}
-
-	strategy := &deploy.RollingStrategy{
+	plan, err := compose.PlanProject(ctx, clusterClient, project, deploy.Options{
 		ForceRecreate:     opts.recreate,
 		SkipHealthMonitor: opts.skipHealth,
-	}
-	composeDeploy, err := compose.NewDeploymentWithStrategy(ctx, clusterClient, project, strategy)
-	if err != nil {
-		return fmt.Errorf("create compose deployment: %w", err)
-	}
-
-	plan, err := composeDeploy.Plan(ctx)
+	})
 	if err != nil {
 		return fmt.Errorf("plan deployment: %w", err)
 	}
@@ -231,6 +150,13 @@ func runDeploy(ctx context.Context, uncli *cli.CLI, opts deployOptions) error {
 		}
 		if !confirmed {
 			return cli.Cancelled("Deploy cancelled. No changes were made.")
+		}
+	}
+
+	if !opts.noBuild {
+		opts.Args = types.NewMappingWithEquals(opts.buildArgs)
+		if err := uncli.BuildForPlan(ctx, clusterClient, project, plan, opts.BuildOptions); err != nil {
+			return err
 		}
 	}
 

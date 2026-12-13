@@ -732,17 +732,25 @@ func (m *Machine) Reset(_ context.Context, _ *pb.ResetRequest) (*emptypb.Empty, 
 
 // ListReplicas uses the same local view as DNS and ingress.
 func (m *Machine) ListReplicas(_ *emptypb.Empty, stream grpc.ServerStreamingServer[pb.ReplicaStatus]) error {
-	records, _, err := m.store.Containers()
+	replicas, _, err := m.store.Containers()
 	if err != nil {
 		return err
 	}
-	for _, r := range records {
+	for _, replica := range replicas {
 		status := &pb.ReplicaStatus{
-			MachineId: r.MachineID, Id: r.ID, ServiceId: r.ServiceID, ServiceName: r.ServiceName,
-			Mode: r.Mode, Image: r.Image, Ports: r.Ports, CustomIngress: r.Caddy != "", Healthy: r.Healthy, Hook: r.Hook,
+			MachineId:     replica.MachineID,
+			Id:            replica.ID,
+			ServiceId:     replica.ServiceID,
+			ServiceName:   replica.ServiceName,
+			Mode:          replica.Mode,
+			Image:         replica.Image,
+			Ports:         replica.Ports,
+			CustomIngress: replica.Caddy != "",
+			Healthy:       replica.Healthy,
+			Hook:          replica.Hook,
 		}
-		if r.IP.IsValid() {
-			status.Address = r.IP.String()
+		if replica.IP.IsValid() {
+			status.Address = replica.IP.String()
 		}
 		if err := stream.Send(status); err != nil {
 			return err
