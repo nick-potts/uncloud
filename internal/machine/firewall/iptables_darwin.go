@@ -1,12 +1,9 @@
 package firewall
 
-import (
-	"fmt"
-	"net/netip"
-)
+import "fmt"
 
 // ConfigureIptablesChains is a stub for Darwin.
-func ConfigureIptablesChains(machineIP netip.Addr, wgPort int) error {
+func ConfigureIptablesChains(wgPort int) error {
 	return fmt.Errorf("not supported on Darwin")
 }
 
