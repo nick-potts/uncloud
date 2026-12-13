@@ -378,7 +378,7 @@ prod-2  <span class="text-green-500">Up</span>     10.210.1.1/24  65.21.45.67   
                             </h2>
                             <p class="text-lg text-zinc-500 mb-6">
                                 Run <code>uc deploy</code> with your standard <code>compose.yaml</code>. It builds the
-                                images, pushes them straight to your machines (transferring only the missing layers),
+                                images, pushes them straight to your machines over Waypost,
                                 and shows a plan of exactly what will change. Confirm, and it rolls out with zero
                                 downtime. And all this takes seconds.
                             </p>
@@ -397,10 +397,7 @@ prod-2  <span class="text-green-500">Up</span>     10.210.1.1/24  65.21.45.67   
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                               d="m9 5 7 7-7 7"/>
                                     </svg>
-                                    <span>No registry to set up, pay for, or authenticate against. Powered by
-                                        <a class="text-zinc-700 underline decoration-zinc-300 underline-offset-2 hover:text-zinc-900 hover:decoration-zinc-400 transition-colors"
-                                           href="https://github.com/psviderski/unregistry" target="_blank"
-                                           rel="noopener">Unregistry</a></span>
+                                    No registry to set up. Compatible Docker stores reuse layers they already have.
                                 </li>
                                 <li class="flex gap-3 items-start">
                                     <svg class="w-4 h-4 text-zinc-400 shrink-0 mt-1" fill="none"
